@@ -873,8 +873,12 @@ async function fetchFullVideosFromDailymotion(
 
 const dmHlsCache = new Map<string, { mediaUrl: string; expiresAt: number }>();
 
-async function resolveDailymotionVariantUrl(dmId: string): Promise<string | null> {
-  const cached = dmHlsCache.get(dmId);
+async function resolveDailymotionVariantUrl(
+  dmId: string,
+  preference: 'highest' | 'lowest' = 'highest'
+): Promise<string | null> {
+  const cacheKey = `${dmId}:${preference}`;
+  const cached = dmHlsCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.mediaUrl;
   }
@@ -907,10 +911,9 @@ async function resolveDailymotionVariantUrl(dmId: string): Promise<string | null
     if (!masterRes.ok) return null;
     const masterText = await masterRes.text();
 
-    // Pick highest bandwidth stream URL from master playlist
     const lines = masterText.split(/\r?\n/).map((l) => l.trim());
-    let bestUrl: string | null = null;
-    let bestBw = -1;
+    let chosenUrl: string | null = null;
+    let bestBw = preference === 'highest' ? -1 : Number.MAX_SAFE_INTEGER;
     let pendingBw = 0;
 
     for (const line of lines) {
@@ -919,16 +922,23 @@ async function resolveDailymotionVariantUrl(dmId: string): Promise<string | null
         pendingBw = bwMatch ? Number(bwMatch[1]) : 0;
       } else if (line && !line.startsWith('#')) {
         const absUrl = new URL(line, masterUrl).toString();
-        if (pendingBw >= bestBw) {
-          bestBw = pendingBw;
-          bestUrl = absUrl;
+        if (preference === 'highest') {
+          if (pendingBw >= bestBw) {
+            bestBw = pendingBw;
+            chosenUrl = absUrl;
+          }
+        } else {
+          if (pendingBw > 0 ? pendingBw < bestBw : chosenUrl === null) {
+            bestBw = pendingBw || bestBw;
+            chosenUrl = absUrl;
+          }
         }
         pendingBw = 0;
       }
     }
 
-    const finalMediaUrl = bestUrl || masterUrl;
-    dmHlsCache.set(dmId, {
+    const finalMediaUrl = chosenUrl || masterUrl;
+    dmHlsCache.set(cacheKey, {
       mediaUrl: finalMediaUrl,
       expiresAt: Date.now() + 8 * 60 * 1000,
     });
@@ -1472,6 +1482,61 @@ async function createServer() {
       nodeStream.pipe(res);
     } catch {
       if (!res.headersSent) res.status(502).end();
+    }
+  });
+
+  app.get('/api/music/hls-audio', async (req, res) => {
+    const dmId = String(req.query.id || '').trim();
+    if (!dmId || !/^[a-zA-Z0-9_-]+$/.test(dmId)) {
+      return res.status(400).send('Invalid video id.');
+    }
+
+    const rawStart = Number(req.query.start || 0);
+    const startSec =
+      Number.isFinite(rawStart) && rawStart > 0 ? Math.min(7200, Math.floor(rawStart)) : 0;
+
+    try {
+      const mediaUrl = await resolveDailymotionVariantUrl(dmId, 'lowest');
+      if (!mediaUrl) {
+        return res.status(404).send('Audio stream not available.');
+      }
+
+      res.setHeader('Content-Type', 'audio/aac');
+      res.setHeader('Cache-Control', 'no-store');
+
+      const ffArgs = [
+        '-y',
+        '-loglevel',
+        'error',
+        '-analyzeduration',
+        '600000',
+        '-probesize',
+        '300000',
+        ...(startSec > 0 ? ['-ss', String(startSec)] : []),
+        '-i',
+        mediaUrl,
+        '-vn',
+        '-c:a',
+        'copy',
+        '-f',
+        'adts',
+        'pipe:1',
+      ];
+
+      const ff = spawn('ffmpeg', ffArgs);
+      ff.stdout.pipe(res);
+
+      const cleanup = () => {
+        if (!ff.killed) ff.kill('SIGKILL');
+      };
+
+      ff.on('error', () => {
+        if (!res.headersSent) res.status(500).end();
+      });
+      res.on('close', cleanup);
+      req.on('close', cleanup);
+    } catch {
+      if (!res.headersSent) res.status(502).send('Audio stream extraction failed.');
     }
   });
 

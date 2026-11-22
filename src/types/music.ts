@@ -12,6 +12,15 @@ export type AppView =
 
 export type MediaKind = 'audio' | 'video';
 
+export type BackgroundVideoMode = 'always' | 'pip' | 'off';
+
+export type BackgroundAudioCapability =
+  | 'matched'
+  | 'extracted'
+  | 'dual'
+  | 'embed'
+  | 'none';
+
 export type EraFilter = 'all' | 'classic' | 'retro' | 'modern' | 'latest';
 
 export type SortOrder = 'relevance' | 'oldest' | 'newest';

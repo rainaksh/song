@@ -41,6 +41,8 @@ import type {
   AppView,
   ArtistSummary,
   AudioQuality,
+  BackgroundAudioCapability,
+  BackgroundVideoMode,
   CollectionDetail,
   DiscoverPayload,
   EraFilter,
@@ -59,10 +61,12 @@ import {
   fetchSearchData,
   fetchSuggestionsData,
   fetchVideosCatalogData,
+  getCachedBackendStatus,
 } from './utils/musicClient';
 
 const FAVORITES_STORAGE_KEY = 'swara_favorites_v1';
 const QUALITY_STORAGE_KEY = 'swara_quality_v1';
+const BG_VIDEO_MODE_STORAGE_KEY = 'swara_bg_video_mode_v1';
 
 const ERA_OPTIONS: Array<{ id: EraFilter; label: string }> = [
   { id: 'all', label: 'All Eras' },
@@ -188,13 +192,25 @@ export default function App() {
   const [videoAudioOnlyMode, setVideoAudioOnlyMode] = useState(false);
   const [videoStandalone, setVideoStandalone] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1);
-  const [videoAutoplayNext, setVideoAutoplayNext] = useState(true);
+  const [bgVideoMode, setBgVideoMode] = useState<BackgroundVideoMode>(() => {
+    try {
+      const saved = localStorage.getItem(BG_VIDEO_MODE_STORAGE_KEY);
+      if (saved === 'always' || saved === 'pip' || saved === 'off') {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'always';
+  });
   const [toastMessage, setToastMessage] = useState('');
   const [bgAudioSynced, setBgAudioSynced] = useState(false);
   const ytControlRef = useRef<YouTubePlayerControls | null>(null);
   const dmControlRef = useRef<YouTubePlayerControls | null>(null);
   const matchedBgAudioRef = useRef<Track | null>(null);
   const bgHandoffActiveRef = useRef(false);
+  const bgExtractedUrlRef = useRef(false);
+  const bgAudioOffsetRef = useRef(0);
   const bgUnlockingRef = useRef(false);
   const isPlayingRef = useRef(false);
   const isEmbedTrackRef = useRef(false);
@@ -224,6 +240,14 @@ export default function App() {
       // ignore
     }
   }, [quality]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(BG_VIDEO_MODE_STORAGE_KEY, bgVideoMode);
+    } catch {
+      // ignore
+    }
+  }, [bgVideoMode]);
 
   // Initial Discover fetch (works with Express backend or static GitHub Pages)
   useEffect(() => {
@@ -454,42 +478,22 @@ export default function App() {
         }
       }
 
-      // Populate upcoming queue from contextList if provided
-      let populatedFromContext = false;
-      if (contextList && contextList.length > 1) {
+      // Populate upcoming queue only for audio collections (no Video Playlist system)
+      if (track.kind === 'video') {
+        setQueue([]);
+      } else if (contextList && contextList.length > 1) {
         const idx = contextList.findIndex((t) => t.id === track.id);
         if (idx !== -1) {
           const upcoming = contextList.slice(idx + 1);
           if (upcoming.length > 0) {
             setQueue(upcoming);
-            populatedFromContext = true;
           }
         }
       }
 
-      // If starting a video without upcoming videos, auto-build a YouTube-style Up Next Video Playlist
-      if (track.kind === 'video' && !populatedFromContext) {
-        const seedTerm =
-          track.artist && track.artist !== 'Music Video' && track.artist !== 'Music Channel'
-            ? `${track.artist.split(',')[0]} songs`
-            : track.title.replace(/#Video|#\S+|\(.*?\)|\[.*?\]/gi, ' ').trim();
-        if (seedTerm) {
-          fetchVideosCatalogData(seedTerm, 10)
-            .then((related) => {
-              const filtered = related.filter((v) => v.id !== track.id);
-              if (filtered.length > 0) {
-                setQueue((prev) => {
-                  const existingVideoIds = new Set(prev.map((q) => q.id));
-                  const fresh = filtered.filter((v) => !existingVideoIds.has(v.id));
-                  return prev.length === 0 ? fresh : [...prev, ...fresh.slice(0, 6)];
-                });
-              }
-            })
-            .catch(() => {});
-        }
-      }
-
       bgHandoffActiveRef.current = false;
+      bgExtractedUrlRef.current = false;
+      bgAudioOffsetRef.current = 0;
       matchedBgAudioRef.current = null;
       setBgAudioSynced(false);
       isEmbedTrackRef.current = isEmbedStream;
@@ -655,7 +659,127 @@ export default function App() {
     }
   }, [volume, isMuted, currentTrack?.kind, videoStandalone]);
 
-  // Background Video Playback + Screen-Off / Tab-Switch Seamless Handoff & Resume
+  // YouTube Premium Background Audio Handoff Engine (Matched Hi-Fi Audio or Live HLS Audio Extractor)
+  const startBackgroundAudioEngine = useCallback(
+    (targetTime: number): boolean => {
+      if (!currentTrack || currentTrack.kind !== 'video') return false;
+      const audio = audioRef.current;
+      if (!audio) return false;
+
+      const matched = matchedBgAudioRef.current;
+      if (matched) {
+        const bgUrl = selectStreamUrl(matched, quality);
+        if (bgUrl) {
+          ytControlRef.current?.pause();
+          dmControlRef.current?.pause();
+          if (videoRef.current && !videoRef.current.paused) {
+            videoRef.current.pause();
+          }
+          bgHandoffActiveRef.current = true;
+          bgExtractedUrlRef.current = false;
+          bgAudioOffsetRef.current = 0;
+          audio.muted = isMuted;
+          audio.volume = isMuted ? 0 : volume;
+          audio.playbackRate = playbackRate;
+          audio.src = bgUrl;
+          const clampedTime =
+            matched.duration > 4
+              ? Math.min(targetTime, Math.max(0, matched.duration - 2))
+              : targetTime;
+          if (clampedTime > 0) {
+            audio.addEventListener(
+              'loadedmetadata',
+              () => {
+                try {
+                  audio.currentTime = clampedTime;
+                } catch {
+                  // ignore out-of-range seek
+                }
+              },
+              { once: true }
+            );
+          }
+          audio.play().catch(() => {});
+          return true;
+        }
+      }
+
+      if (currentTrack.id.startsWith('dm-') && getCachedBackendStatus()) {
+        const dmId = currentTrack.id.replace(/^dm-/, '');
+        if (/^[a-zA-Z0-9_-]+$/.test(dmId)) {
+          const offsetSec = Math.max(0, Math.floor(targetTime));
+          ytControlRef.current?.pause();
+          dmControlRef.current?.pause();
+          if (videoRef.current && !videoRef.current.paused) {
+            videoRef.current.pause();
+          }
+          bgHandoffActiveRef.current = true;
+          bgExtractedUrlRef.current = true;
+          bgAudioOffsetRef.current = offsetSec;
+          audio.muted = isMuted;
+          audio.volume = isMuted ? 0 : volume;
+          audio.playbackRate = playbackRate;
+          audio.src = `/api/music/hls-audio?id=${encodeURIComponent(dmId)}&start=${offsetSec}`;
+          audio.play().catch(() => {});
+          return true;
+        }
+      }
+
+      return false;
+    },
+    [currentTrack, isMuted, playbackRate, quality, volume]
+  );
+
+  const resumeVideoFromBackgroundEngine = useCallback(() => {
+    if (!currentTrack || currentTrack.kind !== 'video') return;
+    if (!bgHandoffActiveRef.current || !audioRef.current) return;
+    const audio = audioRef.current;
+    const resumePos = bgExtractedUrlRef.current
+      ? bgAudioOffsetRef.current + (audio.currentTime || 0)
+      : audio.currentTime || playbackPosRef.current.currentTime || 0;
+    const shouldResume = !audio.paused || isPlayingRef.current;
+    bgHandoffActiveRef.current = false;
+    bgExtractedUrlRef.current = false;
+    bgAudioOffsetRef.current = 0;
+    audio.pause();
+
+    const streamUrl = selectStreamUrl(currentTrack, quality);
+    if (streamUrl.startsWith('yt://') && ytControlRef.current) {
+      ytControlRef.current.seekTo(resumePos);
+      if (shouldResume) ytControlRef.current.play();
+    } else if (streamUrl.startsWith('dm-embed://') && dmControlRef.current) {
+      dmControlRef.current.seekTo(resumePos);
+      if (shouldResume) dmControlRef.current.play();
+    } else if (videoRef.current) {
+      videoRef.current.currentTime = resumePos;
+      if (shouldResume) videoRef.current.play().catch(() => {});
+    }
+  }, [currentTrack, quality]);
+
+  const toggleVideoAudioOnlyMode = useCallback(() => {
+    if (!currentTrack || currentTrack.kind !== 'video') return;
+    if (!videoAudioOnlyMode) {
+      const curPos = playbackPosRef.current.currentTime || 0;
+      setVideoAudioOnlyMode(true);
+      if (!bgHandoffActiveRef.current) {
+        const handedOff = startBackgroundAudioEngine(curPos);
+        if (handedOff) {
+          showToast('Screen-Off Audio Mode active');
+        }
+      }
+    } else {
+      setVideoAudioOnlyMode(false);
+      resumeVideoFromBackgroundEngine();
+    }
+  }, [
+    currentTrack,
+    resumeVideoFromBackgroundEngine,
+    showToast,
+    startBackgroundAudioEngine,
+    videoAudioOnlyMode,
+  ]);
+
+  // YouTube Premium Background Video Playback + Screen-Off / PiP / Minimize Handoff
   useEffect(() => {
     const onVisibilityChange = () => {
       if (!currentTrack || currentTrack.kind !== 'video') return;
@@ -663,48 +787,40 @@ export default function App() {
       if (document.hidden) {
         if (!isPlayingRef.current) return;
 
-        // If we have an exact verified audio companion (for YouTube, Dailymotion embed, or HLS),
-        // hand off immediately to <audio> at the exact timestamp so screen-off playback continues!
-        const matched = matchedBgAudioRef.current;
-        const audio = audioRef.current;
-        if (matched && audio && !bgHandoffActiveRef.current) {
-          const bgUrl = selectStreamUrl(matched, quality);
-          if (bgUrl) {
-            const curPos = playbackPosRef.current.currentTime || 0;
-            ytControlRef.current?.pause();
-            dmControlRef.current?.pause();
-            if (videoRef.current && !videoRef.current.paused) {
-              videoRef.current.pause();
-            }
-            bgHandoffActiveRef.current = true;
-            audio.muted = isMuted;
-            audio.volume = isMuted ? 0 : volume;
-            audio.playbackRate = playbackRate;
-            audio.src = bgUrl;
-            const targetTime =
-              matched.duration > 4
-                ? Math.min(curPos, Math.max(0, matched.duration - 2))
-                : curPos;
-            if (targetTime > 0) {
-              audio.addEventListener(
-                'loadedmetadata',
-                () => {
-                  try {
-                    audio.currentTime = targetTime;
-                  } catch {
-                    // ignore out-of-range seek
-                  }
-                },
-                { once: true }
-              );
-            }
-            audio.play().catch(() => {});
-            return;
+        if (bgVideoMode === 'off') {
+          ytControlRef.current?.pause();
+          dmControlRef.current?.pause();
+          if (videoRef.current && !videoRef.current.paused) {
+            videoRef.current.pause();
           }
+          if (audioRef.current && !audioRef.current.paused) {
+            audioRef.current.pause();
+          }
+          return;
         }
 
-        // Fallback for standalone <video> (HLS/direct MP4 without audio match):
-        // nudge playback once if mobile/desktop browser auto-paused <video> on tab hide.
+        const curPos = playbackPosRef.current.currentTime || 0;
+
+        if (
+          bgVideoMode === 'pip' &&
+          videoStandaloneRef.current &&
+          videoRef.current &&
+          document.pictureInPictureEnabled &&
+          !document.pictureInPictureElement
+        ) {
+          videoRef.current.requestPictureInPicture().catch(() => {
+            if (!bgHandoffActiveRef.current) {
+              startBackgroundAudioEngine(curPos);
+            }
+          });
+          return;
+        }
+
+        if (!bgHandoffActiveRef.current) {
+          const handedOff = startBackgroundAudioEngine(curPos);
+          if (handedOff) return;
+        }
+
         if (videoStandaloneRef.current && videoRef.current) {
           const vid = videoRef.current;
           setTimeout(() => {
@@ -716,32 +832,18 @@ export default function App() {
         return;
       }
 
-      // Returned to foreground (!document.hidden): hand back cleanly from background audio to video
-      if (bgHandoffActiveRef.current && audioRef.current) {
-        const audio = audioRef.current;
-        const resumePos = audio.currentTime || playbackPosRef.current.currentTime || 0;
-        const shouldResume = !audio.paused || isPlayingRef.current;
-        bgHandoffActiveRef.current = false;
-        audio.pause();
-
-        const streamUrl = selectStreamUrl(currentTrack, quality);
-        if (streamUrl.startsWith('yt://') && ytControlRef.current) {
-          ytControlRef.current.seekTo(resumePos);
-          if (shouldResume) ytControlRef.current.play();
-        } else if (streamUrl.startsWith('dm-embed://') && dmControlRef.current) {
-          dmControlRef.current.seekTo(resumePos);
-          if (shouldResume) dmControlRef.current.play();
-        } else if (videoRef.current) {
-          videoRef.current.currentTime = resumePos;
-          if (shouldResume) videoRef.current.play().catch(() => {});
-        }
+      // Returned to foreground (!document.hidden): restore video unless user explicitly chose Audio-Only mode
+      if (bgHandoffActiveRef.current && !videoAudioOnlyMode) {
+        resumeVideoFromBackgroundEngine();
         return;
       }
 
       if (
         !videoStandaloneRef.current &&
+        !bgHandoffActiveRef.current &&
         audioRef.current &&
-        videoRef.current
+        videoRef.current &&
+        !videoAudioOnlyMode
       ) {
         const audio = audioRef.current;
         const vid = videoRef.current;
@@ -759,7 +861,13 @@ export default function App() {
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, [currentTrack, isMuted, playbackRate, quality, volume]);
+  }, [
+    bgVideoMode,
+    currentTrack,
+    resumeVideoFromBackgroundEngine,
+    startBackgroundAudioEngine,
+    videoAudioOnlyMode,
+  ]);
 
   const togglePlay = useCallback(() => {
     if (!currentTrack) return;
@@ -811,7 +919,15 @@ export default function App() {
   const handleSeek = useCallback(
     (time: number) => {
       if (bgHandoffActiveRef.current && audioRef.current) {
-        audioRef.current.currentTime = time;
+        if (bgExtractedUrlRef.current && currentTrack?.id.startsWith('dm-')) {
+          const dmId = currentTrack.id.replace(/^dm-/, '');
+          const offsetSec = Math.max(0, Math.floor(time));
+          bgAudioOffsetRef.current = offsetSec;
+          audioRef.current.src = `/api/music/hls-audio?id=${encodeURIComponent(dmId)}&start=${offsetSec}`;
+          audioRef.current.play().catch(() => {});
+        } else {
+          audioRef.current.currentTime = time;
+        }
         setCurrentTime(time);
         return;
       }
@@ -853,8 +969,15 @@ export default function App() {
 
     if (repeat === 'one') {
       if (bgHandoffActiveRef.current && audioRef.current) {
-        audioRef.current.currentTime = 0;
-        audioRef.current.play().catch(() => {});
+        if (bgExtractedUrlRef.current && currentTrack.id.startsWith('dm-')) {
+          const dmId = currentTrack.id.replace(/^dm-/, '');
+          bgAudioOffsetRef.current = 0;
+          audioRef.current.src = `/api/music/hls-audio?id=${encodeURIComponent(dmId)}&start=0`;
+          audioRef.current.play().catch(() => {});
+        } else {
+          audioRef.current.currentTime = 0;
+          audioRef.current.play().catch(() => {});
+        }
         return;
       }
       const streamUrl = selectStreamUrl(currentTrack, quality);
@@ -884,7 +1007,42 @@ export default function App() {
       return;
     }
 
-    if (currentTrack.kind === 'video' && !videoAutoplayNext && repeat === 'off') {
+    if (currentTrack.kind === 'video') {
+      if (repeat === 'all') {
+        if (bgHandoffActiveRef.current && audioRef.current) {
+          if (bgExtractedUrlRef.current && currentTrack.id.startsWith('dm-')) {
+            const dmId = currentTrack.id.replace(/^dm-/, '');
+            bgAudioOffsetRef.current = 0;
+            audioRef.current.src = `/api/music/hls-audio?id=${encodeURIComponent(dmId)}&start=0`;
+            audioRef.current.play().catch(() => {});
+          } else {
+            audioRef.current.currentTime = 0;
+            audioRef.current.play().catch(() => {});
+          }
+          return;
+        }
+        const streamUrl = selectStreamUrl(currentTrack, quality);
+        if (streamUrl.startsWith('yt://')) {
+          ytControlRef.current?.seekTo(0);
+          ytControlRef.current?.play();
+          return;
+        }
+        if (streamUrl.startsWith('dm-embed://')) {
+          dmControlRef.current?.seekTo(0);
+          dmControlRef.current?.play();
+          return;
+        }
+        const el = getActiveMediaElement();
+        if (el) {
+          el.currentTime = 0;
+          el.play().catch(() => {});
+        }
+        if (!videoStandaloneRef.current && videoRef.current) {
+          videoRef.current.currentTime = 0;
+          if (!document.hidden) videoRef.current.play().catch(() => {});
+        }
+        return;
+      }
       setIsPlaying(false);
       return;
     }
@@ -902,44 +1060,12 @@ export default function App() {
     }
 
     if (repeat === 'all') {
-      if (selectStreamUrl(currentTrack, quality).startsWith('yt://')) {
-        ytControlRef.current?.seekTo(0);
-        ytControlRef.current?.play();
-        return;
-      }
       const el = getActiveMediaElement();
       if (el) {
         el.currentTime = 0;
         el.play().catch(() => {});
       }
-      if (
-        currentTrack.kind === 'video' &&
-        !videoStandaloneRef.current &&
-        videoRef.current
-      ) {
-        videoRef.current.currentTime = 0;
-        if (!document.hidden) videoRef.current.play().catch(() => {});
-      }
       return;
-    }
-
-    if (currentTrack.kind === 'video' && videoAutoplayNext) {
-      try {
-        const seed =
-          currentTrack.artist && currentTrack.artist !== 'Music Channel'
-            ? `${currentTrack.artist.split(',')[0]} songs`
-            : currentTrack.title.replace(/#Video|#\S+|\(.*?\)|\[.*?\]/gi, ' ').trim();
-        const videos = await fetchVideosCatalogData(seed || 'hindi hits', 10);
-        const filtered = videos.filter((v) => v.id !== currentTrack.id);
-        if (filtered.length > 0) {
-          const [first, ...rest] = filtered;
-          setQueue(rest);
-          playTrack(first);
-          return;
-        }
-      } catch {
-        // fallback
-      }
     }
 
     if (autoplayRadio && currentTrack.kind === 'audio') {
@@ -957,7 +1083,7 @@ export default function App() {
     }
 
     setIsPlaying(false);
-  }, [autoplayRadio, currentTrack, getActiveMediaElement, playTrack, quality, queue, repeat, shuffle, videoAutoplayNext]);
+  }, [autoplayRadio, currentTrack, getActiveMediaElement, playTrack, quality, queue, repeat, shuffle]);
 
   const handlePrev = useCallback(() => {
     const el = getActiveMediaElement();
@@ -998,42 +1124,28 @@ export default function App() {
     handlePrevRef.current = handlePrev;
   }, [playTrack, handleNext, handlePrev]);
 
-  // Pre-fetch upcoming Radio / Video Playlist BEFORE the current song ends so
+  // Pre-fetch upcoming Audio Radio suggestions BEFORE the current song ends so
   // background / screen-off track transitions start synchronously without an async fetch gap.
   useEffect(() => {
-    if (!currentTrack || queue.length > 0) return;
+    if (!currentTrack || currentTrack.kind !== 'audio' || queue.length > 0 || !autoplayRadio) {
+      return;
+    }
     let cancelled = false;
 
     const timer = setTimeout(() => {
-      if (currentTrack.kind === 'audio' && autoplayRadio) {
-        fetchSuggestionsData(currentTrack.artist, currentTrack.id)
-          .then((tracks) => {
-            if (cancelled || tracks.length === 0) return;
-            setQueue((prev) => (prev.length === 0 ? tracks : prev));
-          })
-          .catch(() => {});
-      } else if (currentTrack.kind === 'video' && videoAutoplayNext) {
-        const seed =
-          currentTrack.artist && currentTrack.artist !== 'Music Channel'
-            ? `${currentTrack.artist.split(',')[0]} songs`
-            : currentTrack.title.replace(/#Video|#\S+|\(.*?\)|\[.*?\]/gi, ' ').trim();
-        fetchVideosCatalogData(seed || 'hindi hits', 10)
-          .then((videos) => {
-            if (cancelled) return;
-            const filtered = videos.filter((v) => v.id !== currentTrack.id);
-            if (filtered.length > 0) {
-              setQueue((prev) => (prev.length === 0 ? filtered : prev));
-            }
-          })
-          .catch(() => {});
-      }
+      fetchSuggestionsData(currentTrack.artist, currentTrack.id)
+        .then((tracks) => {
+          if (cancelled || tracks.length === 0) return;
+          setQueue((prev) => (prev.length === 0 ? tracks : prev));
+        })
+        .catch(() => {});
     }, 1500);
 
     return () => {
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [currentTrack, queue.length, autoplayRadio, videoAutoplayNext]);
+  }, [currentTrack, queue.length, autoplayRadio]);
 
   // MediaSession API: Lock Screen & Background controls for Audio, Direct Video & Embeds
   useEffect(() => {
@@ -1248,7 +1360,9 @@ export default function App() {
 
     const el = getActiveMediaElement();
     const activeDur = el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : duration;
-    const activePos = el ? el.currentTime : currentTime;
+    const activePos = el
+      ? (bgExtractedUrlRef.current ? bgAudioOffsetRef.current : 0) + el.currentTime
+      : currentTime;
     const activeRate = el?.playbackRate || playbackRate || 1;
     if (
       activeDur > 0 &&
@@ -1499,10 +1613,7 @@ export default function App() {
         if (data.matched && data.video) {
           setCinemaVisualMode(false);
           setVideoAudioOnlyMode(false);
-          playTrack(
-            data.video,
-            data.candidates && data.candidates.length > 0 ? data.candidates : [data.video]
-          );
+          playTrack(data.video);
           return;
         }
 
@@ -1597,6 +1708,23 @@ export default function App() {
   const currentVideoStreamUrl =
     currentTrack?.kind === 'video' ? selectStreamUrl(currentTrack, quality) : '';
 
+  const bgAudioCapability = useMemo<BackgroundAudioCapability>(() => {
+    if (!currentTrack || currentTrack.kind !== 'video') return 'none';
+    if (bgAudioSynced && matchedBgAudioRef.current) return 'matched';
+    if (
+      currentTrack.id.startsWith('local-') ||
+      (!videoStandalone &&
+        !currentVideoStreamUrl.startsWith('yt://') &&
+        !currentVideoStreamUrl.startsWith('dm-embed://'))
+    ) {
+      return 'dual';
+    }
+    if (currentTrack.id.startsWith('dm-') && getCachedBackendStatus()) {
+      return 'extracted';
+    }
+    return 'embed';
+  }, [bgAudioSynced, currentTrack, currentVideoStreamUrl, videoStandalone]);
+
   const cycleRepeat = () => {
     setRepeat((prev) => (prev === 'off' ? 'all' : prev === 'all' ? 'one' : 'off'));
   };
@@ -1650,7 +1778,8 @@ export default function App() {
           ) {
             return;
           }
-          setCurrentTime(audio.currentTime);
+          const offsetPos = bgExtractedUrlRef.current ? bgAudioOffsetRef.current : 0;
+          setCurrentTime(offsetPos + audio.currentTime);
 
           // Keep visible muted <video> frame-synced while screen is on
           if (
@@ -2575,7 +2704,7 @@ export default function App() {
                               key={vid.id}
                               video={vid}
                               isCurrent={currentTrack?.id === vid.id}
-                              onPlay={(v) => playTrack(v, filteredSearchVideos)}
+                              onPlay={(v) => playTrack(v)}
                               onSwitchToAudio={switchToAudioForTrack}
                             />
                           ))}
@@ -2658,17 +2787,6 @@ export default function App() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
-                  {filteredVideoCatalog.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => playCollectionNonstop(filteredVideoCatalog)}
-                      className="h-10 px-4 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Play size={14} className="fill-zinc-950" />
-                      <span>Play All Videos</span>
-                    </button>
-                  )}
-
                   <button
                     type="button"
                     onClick={() => fileInputRef.current?.click()}
@@ -2797,17 +2915,6 @@ export default function App() {
                       </button>
                     ))}
                   </div>
-
-                  {filteredVideoCatalog.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => playCollectionNonstop(filteredVideoCatalog)}
-                      className="h-9 px-3.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      <Play size={13} className="fill-zinc-950" />
-                      <span>Play Video Playlist</span>
-                    </button>
-                  )}
                 </div>
               </div>
 
@@ -2854,7 +2961,7 @@ export default function App() {
                       key={vid.id}
                       video={vid}
                       isCurrent={currentTrack?.id === vid.id}
-                      onPlay={(v) => playTrack(v, filteredVideoCatalog)}
+                      onPlay={(v) => playTrack(v)}
                       onSwitchToAudio={switchToAudioForTrack}
                     />
                   ))}
@@ -3307,7 +3414,11 @@ export default function App() {
         visualMode={cinemaVisualMode}
         onExitVisualMode={() => setCinemaVisualMode(false)}
         audioOnlyVideo={videoAudioOnlyMode}
-        onShowVideoStage={() => setVideoAudioOnlyMode(false)}
+        onShowVideoStage={toggleVideoAudioOnlyMode}
+        onToggleVideoAudioOnly={toggleVideoAudioOnlyMode}
+        bgVideoMode={bgVideoMode}
+        onChangeBgVideoMode={setBgVideoMode}
+        bgAudioCapability={bgAudioCapability}
         videoMuted={!videoStandalone}
         playbackRate={playbackRate}
         onPlaybackRateChange={handlePlaybackRateChange}
@@ -3319,15 +3430,6 @@ export default function App() {
           setCurrentTime(cur);
           if (dur > 0) setDuration(dur);
         }}
-        playlist={queue}
-        autoplayNext={videoAutoplayNext}
-        onToggleAutoplay={() => setVideoAutoplayNext((a) => !a)}
-        onSelectPlaylistTrack={(item) => {
-          const remaining = queue.filter((q) => q.id !== item.id);
-          setQueue(remaining);
-          playTrack(item);
-        }}
-        onRemovePlaylistTrack={(idx) => removeFromQueue(idx)}
         onVideoTimeUpdate={() => {
           if (bgHandoffActiveRef.current) return;
           if (videoStandaloneRef.current && videoRef.current) {

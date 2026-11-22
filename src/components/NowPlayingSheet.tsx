@@ -2,8 +2,8 @@ import { useEffect, useRef, useState, type MutableRefObject, type RefObject } fr
 import {
   ChevronDown,
   FileText,
+  Headphones,
   Heart,
-  ListMusic,
   Loader2,
   Maximize2,
   Mic2,
@@ -11,17 +11,24 @@ import {
   Pause,
   PictureInPicture2,
   Play,
+  Power,
   Repeat,
   Repeat1,
   Shuffle,
   SkipBack,
   SkipForward,
+  Smartphone,
   Video,
   Volume2,
   VolumeX,
-  X,
 } from 'lucide-react';
-import type { AudioQuality, RepeatMode, Track } from '../types/music';
+import type {
+  AudioQuality,
+  BackgroundAudioCapability,
+  BackgroundVideoMode,
+  RepeatMode,
+  Track,
+} from '../types/music';
 import { formatDuration } from '../utils/format';
 import { ArtworkImage } from './ArtworkImage';
 import { LyricsPanel } from './LyricsPanel';
@@ -139,11 +146,10 @@ interface NowPlayingSheetProps {
   dmControlRef?: MutableRefObject<YouTubePlayerControls | null>;
   onYtTimeUpdate?: (current: number, dur: number) => void;
   bgAudioSynced?: boolean;
-  playlist?: Track[];
-  autoplayNext?: boolean;
-  onToggleAutoplay?: () => void;
-  onSelectPlaylistTrack?: (track: Track) => void;
-  onRemovePlaylistTrack?: (index: number) => void;
+  bgVideoMode?: BackgroundVideoMode;
+  onChangeBgVideoMode?: (mode: BackgroundVideoMode) => void;
+  bgAudioCapability?: BackgroundAudioCapability;
+  onToggleVideoAudioOnly?: () => void;
   audioOnlyVideo?: boolean;
   onShowVideoStage?: () => void;
 }
@@ -194,11 +200,10 @@ export function NowPlayingSheet({
   dmControlRef,
   onYtTimeUpdate,
   bgAudioSynced = false,
-  playlist = [],
-  autoplayNext = true,
-  onToggleAutoplay,
-  onSelectPlaylistTrack,
-  onRemovePlaylistTrack,
+  bgVideoMode = 'always',
+  onChangeBgVideoMode,
+  bgAudioCapability = 'none',
+  onToggleVideoAudioOnly,
   audioOnlyVideo = false,
   onShowVideoStage,
 }: NowPlayingSheetProps) {
@@ -210,7 +215,6 @@ export function NowPlayingSheet({
   const dmTimeRef = useRef({ cur: 0, dur: 0 });
   const [showDesktopLyrics, setShowDesktopLyrics] = useState(true);
   const [mobileAudioView, setMobileAudioView] = useState<'media' | 'lyrics'>('media');
-  const [videoSidebarTab, setVideoSidebarTab] = useState<'playlist' | 'lyrics'>('playlist');
 
   const callbacksRef = useRef({
     onVideoEnded,
@@ -516,7 +520,7 @@ export function NowPlayingSheet({
       {/* Top bar */}
       <header
         className={`relative z-10 flex items-center justify-between px-4 sm:px-8 py-4 w-full mx-auto ${
-          showVideoStage || showDesktopLyrics ? 'max-w-6xl' : 'max-w-4xl'
+          showDesktopLyrics ? 'max-w-6xl' : 'max-w-4xl'
         }`}
       >
         <button
@@ -529,10 +533,17 @@ export function NowPlayingSheet({
         </button>
 
         <span className="text-xs font-medium text-zinc-400 tracking-wide truncate px-2">
-          {showVideoStage
-            ? bgAudioSynced || (!isYoutube && !isDmEmbed)
-              ? 'Video Stage · Screen-Off Background Ready'
-              : 'Full Video Theater · Continuous Playlist'
+          {isVideo
+            ? bgVideoMode === 'off'
+              ? 'Video Theater · Background Play Off'
+              : bgAudioCapability === 'matched' ||
+                  bgAudioCapability === 'extracted' ||
+                  bgAudioCapability === 'dual' ||
+                  bgAudioSynced
+                ? bgVideoMode === 'pip'
+                  ? 'Background Video · Floating PiP & Screen-Off Ready'
+                  : 'Background Video · Screen-Off Audio Armed'
+                : 'Video Theater · Mini Window Ready'
             : bgAudioSynced || (!isYoutube && !isDmEmbed)
               ? showCinemaVisual
                 ? 'Cinema Visual Stage · Background Ready'
@@ -541,25 +552,23 @@ export function NowPlayingSheet({
         </span>
 
         <div className="flex items-center gap-1 shrink-0">
-          {!showVideoStage && (
-            <button
-              type="button"
-              onClick={() => {
-                setShowDesktopLyrics((v) => !v);
-                setMobileAudioView((v) => (v === 'lyrics' ? 'media' : 'lyrics'));
-              }}
-              className={`hidden lg:inline-flex min-h-[44px] px-3 items-center gap-1.5 rounded-xl text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                showDesktopLyrics
-                  ? 'text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/20'
-                  : 'text-zinc-300 hover:text-white hover:bg-white/[0.08]'
-              }`}
-              aria-pressed={showDesktopLyrics}
-              aria-label={showDesktopLyrics ? 'Hide lyrics panel' : 'Show lyrics panel'}
-            >
-              <FileText size={16} />
-              <span>Lyrics</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              setShowDesktopLyrics((v) => !v);
+              setMobileAudioView((v) => (v === 'lyrics' ? 'media' : 'lyrics'));
+            }}
+            className={`hidden lg:inline-flex min-h-[44px] px-3 items-center gap-1.5 rounded-xl text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              showDesktopLyrics
+                ? 'text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/20'
+                : 'text-zinc-300 hover:text-white hover:bg-white/[0.08]'
+            }`}
+            aria-pressed={showDesktopLyrics}
+            aria-label={showDesktopLyrics ? 'Hide lyrics panel' : 'Show lyrics panel'}
+          >
+            <FileText size={16} />
+            <span>Lyrics</span>
+          </button>
           <button
             type="button"
             onClick={onToggleFavorite}
@@ -578,48 +587,58 @@ export function NowPlayingSheet({
       {/* Main focal media */}
       <div
         className={`relative z-10 flex-1 w-full mx-auto px-4 sm:px-8 pb-10 pt-2 ${
-          showVideoStage
-            ? 'max-w-6xl grid grid-cols-1 lg:grid-cols-[1fr_380px] gap-6 items-start'
-            : showDesktopLyrics
-              ? 'max-w-6xl grid grid-cols-1 lg:grid-cols-[1fr_420px] gap-8 items-start lg:items-center'
-              : 'max-w-2xl flex flex-col items-center justify-center'
+          showDesktopLyrics
+            ? 'max-w-6xl grid grid-cols-1 lg:grid-cols-[1fr_420px] gap-8 items-start lg:items-center'
+            : 'max-w-3xl flex flex-col items-center justify-center'
         }`}
       >
         <div className="w-full flex flex-col items-center">
-          {/* Mobile segmented switch for Audio Cover vs Synced Lyrics */}
-          {!showVideoStage && (
-            <div className="lg:hidden mb-4 flex items-center gap-1 p-1 rounded-xl bg-white/[0.06] border border-white/[0.08]">
-              <button
-                type="button"
-                onClick={() => setMobileAudioView('media')}
-                className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                  mobileAudioView === 'media'
-                    ? 'bg-emerald-500 text-zinc-950 font-semibold'
-                    : 'text-zinc-300 hover:text-white'
-                }`}
-              >
-                {showCinemaVisual ? 'Cinema View' : 'Cover'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setMobileAudioView('lyrics')}
-                className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                  mobileAudioView === 'lyrics'
-                    ? 'bg-emerald-500 text-zinc-950 font-semibold'
-                    : 'text-zinc-300 hover:text-white'
-                }`}
-              >
-                <FileText size={13} />
-                <span>Lyrics</span>
-              </button>
+          {/* Mobile segmented switch for Media (Video/Cover) vs Synced Lyrics */}
+          <div className="lg:hidden mb-4 flex items-center gap-1 p-1 rounded-xl bg-white/[0.06] border border-white/[0.08]">
+            <button
+              type="button"
+              onClick={() => setMobileAudioView('media')}
+              className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                mobileAudioView === 'media'
+                  ? 'bg-emerald-500 text-zinc-950 font-semibold'
+                  : 'text-zinc-300 hover:text-white'
+              }`}
+            >
+              {showVideoStage ? 'Video' : showCinemaVisual ? 'Cinema View' : 'Cover'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobileAudioView('lyrics')}
+              className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                mobileAudioView === 'lyrics'
+                  ? 'bg-emerald-500 text-zinc-950 font-semibold'
+                  : 'text-zinc-300 hover:text-white'
+              }`}
+            >
+              <FileText size={13} />
+              <span>Lyrics</span>
+            </button>
+          </div>
+
+          {isVideo && mobileAudioView === 'lyrics' && showVideoStage && (
+            <div className="w-full max-w-lg lg:hidden mb-3">
+              <LyricsPanel
+                track={track}
+                currentTime={currentTime}
+                onSeek={onSeek}
+                className="h-[340px]"
+              />
             </div>
           )}
+
           {isVideo && (
             <div
               className={
                 audioOnlyVideo
                   ? 'fixed bottom-0 right-0 w-16 h-9 opacity-[0.01] pointer-events-none overflow-hidden -z-10'
-                  : 'w-full aspect-video rounded-2xl overflow-hidden bg-black border border-white/[0.1] shadow-2xl relative'
+                  : mobileAudioView === 'lyrics'
+                    ? 'hidden lg:block w-full aspect-video rounded-2xl overflow-hidden bg-black border border-white/[0.1] shadow-2xl relative'
+                    : 'w-full aspect-video rounded-2xl overflow-hidden bg-black border border-white/[0.1] shadow-2xl relative'
               }
             >
               {isYoutube ? (
@@ -790,6 +809,124 @@ export function NowPlayingSheet({
             </>
           )}
 
+          {/* YouTube Premium–Style Background Video Play System */}
+          {isVideo && (
+            <div className="w-full mt-4 rounded-xl bg-[#12151C]/90 border border-white/[0.08] p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    className={`w-2 h-2 rounded-full shrink-0 ${
+                      bgVideoMode === 'off'
+                        ? 'bg-zinc-500'
+                        : bgAudioCapability === 'matched' ||
+                            bgAudioCapability === 'extracted' ||
+                            bgAudioCapability === 'dual' ||
+                            bgAudioSynced
+                          ? 'bg-emerald-400'
+                          : 'bg-amber-400'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span className="text-xs font-semibold text-white">
+                    Background Play
+                  </span>
+                  <span className="text-[11px] text-zinc-400 truncate">
+                    {bgVideoMode === 'off'
+                      ? 'Paused on lock / minimize'
+                      : bgAudioCapability === 'matched'
+                        ? 'Hi-Fi Audio Handoff Armed'
+                        : bgAudioCapability === 'extracted'
+                          ? 'Live Audio Extractor Armed'
+                          : bgAudioCapability === 'dual'
+                            ? 'Native Background Stream Armed'
+                            : 'Browser Embed / PiP Active'}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  {typeof document !== 'undefined' &&
+                    document.pictureInPictureEnabled &&
+                    !isYoutube &&
+                    !isDmEmbed &&
+                    !audioOnlyVideo && (
+                      <button
+                        type="button"
+                        onClick={handlePiP}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] transition-colors whitespace-nowrap shrink-0"
+                        title="Open Floating Mini Window (PiP)"
+                      >
+                        <PictureInPicture2 size={13} />
+                        <span>Mini Window</span>
+                      </button>
+                    )}
+
+                  {onToggleVideoAudioOnly && (
+                    <button
+                      type="button"
+                      onClick={onToggleVideoAudioOnly}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
+                        audioOnlyVideo
+                          ? 'bg-emerald-500 text-zinc-950 border-emerald-400 font-semibold'
+                          : 'bg-emerald-500/12 hover:bg-emerald-500/20 text-emerald-300 border-emerald-500/25'
+                      }`}
+                    >
+                      {audioOnlyVideo ? <Video size={13} /> : <Headphones size={13} />}
+                      <span>
+                        {audioOnlyVideo ? 'Back to Video' : 'Audio Mode (Screen-Off)'}
+                      </span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {onChangeBgVideoMode && (
+                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-black/35 border border-white/[0.05]">
+                  {(
+                    [
+                      {
+                        id: 'always',
+                        label: 'Always On',
+                        hint: 'Lock screen',
+                        icon: Smartphone,
+                      },
+                      {
+                        id: 'pip',
+                        label: 'Floating PiP',
+                        hint: 'Mini window',
+                        icon: PictureInPicture2,
+                      },
+                      {
+                        id: 'off',
+                        label: 'Off',
+                        hint: 'Pause on hide',
+                        icon: Power,
+                      },
+                    ] as const
+                  ).map((opt) => {
+                    const Icon = opt.icon;
+                    const active = bgVideoMode === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onChangeBgVideoMode(opt.id)}
+                        className={`min-h-[38px] px-2.5 py-1.5 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                          active
+                            ? 'bg-emerald-500 text-zinc-950 font-semibold shadow-sm'
+                            : 'text-zinc-300 hover:text-white hover:bg-white/[0.05]'
+                        }`}
+                        title={opt.hint}
+                      >
+                        <Icon size={13} />
+                        <span>{opt.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
           <div className={`w-full mt-5 ${isVideo ? 'text-left' : 'max-w-lg text-center'}`}>
             <h2 className="text-xl sm:text-2xl font-display font-semibold text-white tracking-tight text-balance">
               {track.title}
@@ -841,10 +978,10 @@ export function NowPlayingSheet({
                 <button
                   type="button"
                   onClick={() => onSwitchToAudio(track)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-emerald-400 hover:text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-500/20 transition-colors"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] transition-colors"
                 >
                   <Music size={13} />
-                  <span>Switch to Audio</span>
+                  <span>Switch to Official Audio Track</span>
                 </button>
               )}
 
@@ -855,7 +992,7 @@ export function NowPlayingSheet({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-emerald-400 hover:text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-500/20 transition-colors"
                 >
                   <Video size={13} />
-                  <span>Switch to Video</span>
+                  <span>Back to Video</span>
                 </button>
               )}
 
@@ -1045,8 +1182,8 @@ export function NowPlayingSheet({
           </div>
         </div>
 
-        {/* Right Side (Audio Mode Desktop): Real-Time Synced Lyrics Panel */}
-        {!showVideoStage && showDesktopLyrics && (
+        {/* Right Side (Desktop): Real-Time Synced Lyrics Panel (No Video Playlist) */}
+        {showDesktopLyrics && (
           <div className="hidden lg:block w-full">
             <LyricsPanel
               track={track}
@@ -1055,149 +1192,6 @@ export function NowPlayingSheet({
               className="h-[580px]"
             />
           </div>
-        )}
-
-        {/* Right Side (Video Mode): YouTube-Style Up Next Playlist & Synced Lyrics Tabs */}
-        {showVideoStage && (
-          <aside className="w-full rounded-2xl bg-[#121419]/95 border border-white/[0.08] overflow-hidden flex flex-col max-h-[600px]">
-            <div className="px-3.5 py-2.5 border-b border-white/[0.08] flex items-center justify-between gap-2 bg-[#161920]">
-              <div className="flex items-center gap-1 p-1 rounded-lg bg-black/30">
-                <button
-                  type="button"
-                  onClick={() => setVideoSidebarTab('playlist')}
-                  className={`min-h-[34px] px-3 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                    videoSidebarTab === 'playlist'
-                      ? 'bg-emerald-500 text-zinc-950 font-semibold'
-                      : 'text-zinc-300 hover:text-white'
-                  }`}
-                >
-                  <ListMusic size={13} />
-                  <span>Up Next ({playlist.length + 1})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setVideoSidebarTab('lyrics')}
-                  className={`min-h-[34px] px-3 py-1 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                    videoSidebarTab === 'lyrics'
-                      ? 'bg-emerald-500 text-zinc-950 font-semibold'
-                      : 'text-zinc-300 hover:text-white'
-                  }`}
-                >
-                  <FileText size={13} />
-                  <span>Lyrics</span>
-                </button>
-              </div>
-
-              {videoSidebarTab === 'playlist' && onToggleAutoplay && (
-                <button
-                  type="button"
-                  onClick={onToggleAutoplay}
-                  className={`px-2.5 py-1.5 rounded-lg text-[11px] font-medium border transition-colors whitespace-nowrap shrink-0 ${
-                    autoplayNext
-                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                      : 'bg-white/[0.04] text-zinc-400 border-white/[0.08]'
-                  }`}
-                  title="Auto-play next video in playlist"
-                >
-                  Autoplay {autoplayNext ? 'ON' : 'OFF'}
-                </button>
-              )}
-            </div>
-
-            {videoSidebarTab === 'lyrics' ? (
-              <LyricsPanel
-                track={track}
-                currentTime={currentTime}
-                onSeek={onSeek}
-                className="border-0 rounded-none bg-transparent flex-1"
-              />
-            ) : (
-              <div className="overflow-y-auto divide-y divide-white/[0.05]">
-                {/* Currently Playing item at top */}
-                <div className="p-3 bg-emerald-500/10 flex items-center gap-3">
-                  <span className="w-5 text-center text-[11px] font-mono text-emerald-400 shrink-0">
-                    ▶
-                  </span>
-                  <div className="relative w-24 aspect-video rounded-lg overflow-hidden bg-black shrink-0">
-                    <ArtworkImage
-                      src={track.artwork.medium || track.artwork.small}
-                      alt={track.title}
-                      className="w-full h-full object-cover"
-                      iconSize={16}
-                    />
-                    {effectiveDuration > 0 && (
-                      <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/80 text-[10px] font-mono tabular-nums text-white">
-                        {formatDuration(effectiveDuration)}
-                      </span>
-                    )}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <p className="text-xs font-medium text-emerald-300 line-clamp-2">
-                      {track.title}
-                    </p>
-                    <p className="text-[11px] text-zinc-400 truncate mt-0.5">
-                      {track.artist}
-                    </p>
-                  </div>
-                </div>
-
-                {playlist.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-zinc-500">
-                    Loading related videos for playlist...
-                  </div>
-                ) : (
-                  playlist.map((item, idx) => (
-                    <div
-                      key={`${item.id}-${idx}`}
-                      className="group p-3 hover:bg-white/[0.04] transition-colors flex items-center gap-2.5"
-                    >
-                      <span className="w-5 text-center text-[11px] font-mono tabular-nums text-zinc-500 shrink-0">
-                        {idx + 1}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onSelectPlaylistTrack?.(item)}
-                        className="flex-1 min-w-0 flex items-center gap-3 text-left focus-visible:outline-none"
-                      >
-                        <div className="relative w-24 aspect-video rounded-lg overflow-hidden bg-black shrink-0">
-                          <ArtworkImage
-                            src={item.artwork.medium || item.artwork.small}
-                            alt={item.title}
-                            className="w-full h-full object-cover"
-                            iconSize={16}
-                          />
-                          {item.duration > 0 && (
-                            <span className="absolute bottom-1 right-1 px-1 py-0.5 rounded bg-black/80 text-[10px] font-mono tabular-nums text-white">
-                              {formatDuration(item.duration)}
-                            </span>
-                          )}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <p className="text-xs font-medium text-zinc-100 group-hover:text-emerald-300 line-clamp-2 transition-colors">
-                            {item.title}
-                          </p>
-                          <p className="text-[11px] text-zinc-400 truncate mt-0.5">
-                            {item.artist}
-                          </p>
-                        </div>
-                      </button>
-
-                      {onRemovePlaylistTrack && (
-                        <button
-                          type="button"
-                          onClick={() => onRemovePlaylistTrack(idx)}
-                          className="p-1.5 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-white/[0.06] opacity-70 group-hover:opacity-100 transition-opacity shrink-0"
-                          aria-label={`Remove ${item.title} from playlist`}
-                        >
-                          <X size={14} />
-                        </button>
-                      )}
-                    </div>
-                  ))
-                )}
-              </div>
-            )}
-          </aside>
         )}
       </div>
     </div>
