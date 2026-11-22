@@ -1,4 +1,4 @@
-import { Film, Heart, ListPlus, Mic2, Music, Pause, Play, Video, X } from 'lucide-react';
+import { Heart, ListPlus, Mic2, Pause, Play, X } from 'lucide-react';
 import type { Track } from '../types/music';
 import { formatDuration } from '../utils/format';
 import { ArtworkImage } from './ArtworkImage';
@@ -15,8 +15,6 @@ interface TrackRowProps {
   onRemoveFromQueue?: (index: number) => void;
   onOpenArtist?: (artistId: string, artistName: string) => void;
   onOpenAlbum?: (albumId: string) => void;
-  onWatchVideo?: (track: Track) => void;
-  onSwitchToAudio?: (track: Track) => void;
 }
 
 export function TrackRow({
@@ -31,8 +29,6 @@ export function TrackRow({
   onRemoveFromQueue,
   onOpenArtist,
   onOpenAlbum,
-  onWatchVideo,
-  onSwitchToAudio,
 }: TrackRowProps) {
   const launchInfo =
     track.releaseDate && track.releaseDate !== 'Unknown'
@@ -100,9 +96,6 @@ export function TrackRow({
           >
             {track.title}
           </p>
-          {track.kind === 'video' && (
-            <Film size={13} className="text-emerald-400 shrink-0" aria-label="Video" />
-          )}
         </button>
 
         <p className="text-xs text-zinc-400 truncate mt-0.5">
@@ -151,33 +144,7 @@ export function TrackRow({
           {formatDuration(track.duration)}
         </span>
 
-        {onWatchVideo && track.kind === 'audio' && (
-          <button
-            type="button"
-            onClick={() => onWatchVideo(track)}
-            className="inline-flex items-center gap-1 px-2 sm:px-2.5 h-8 rounded-lg text-[11px] font-medium text-zinc-300 hover:text-emerald-300 bg-white/[0.04] hover:bg-emerald-500/10 border border-white/[0.06] transition-colors whitespace-nowrap shrink-0"
-            title={`Switch to Video for ${track.title}`}
-            aria-label={`Switch to Video for ${track.title}`}
-          >
-            <Video size={13} />
-            <span className="hidden md:inline">Switch to Video</span>
-          </button>
-        )}
-
-        {onSwitchToAudio && track.kind === 'video' && (
-          <button
-            type="button"
-            onClick={() => onSwitchToAudio(track)}
-            className="inline-flex items-center gap-1 px-2 sm:px-2.5 h-8 rounded-lg text-[11px] font-medium text-zinc-300 hover:text-emerald-300 bg-white/[0.04] hover:bg-emerald-500/10 border border-white/[0.06] transition-colors whitespace-nowrap shrink-0"
-            title={`Switch to Audio for ${track.title}`}
-            aria-label={`Switch to Audio for ${track.title}`}
-          >
-            <Music size={13} />
-            <span className="hidden md:inline">Switch to Audio</span>
-          </button>
-        )}
-
-        {onOpenArtist && (artistQueryId || artistQueryName) && track.kind === 'audio' && (
+        {onOpenArtist && (artistQueryId || artistQueryName) && (
           <button
             type="button"
             onClick={() => onOpenArtist(artistQueryId, artistQueryName)}

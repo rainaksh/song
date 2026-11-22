@@ -6,6 +6,7 @@ import type {
   LyricLine,
   LyricsResponse,
   PlaylistSummary,
+  ResolvedLinkResponse,
   SearchResponse,
   Track,
 } from '../types/music';
@@ -654,14 +655,6 @@ const STATIC_DISCOVER_SEEDS = [
     query: 'pawan singh khesari lal bhojpuri hits',
     kind: 'audio' as const,
   },
-  {
-    id: 'hd-music-videos',
-    title: 'Ad-Free Music Videos',
-    subtitle: 'Watch official music videos in clean, uninterrupted playback',
-    eraLabel: 'All Eras · Video',
-    query: 'bollywood hits',
-    kind: 'video' as const,
-  },
 ];
 
 export async function fetchDiscoverData(): Promise<DiscoverPayload> {
@@ -677,10 +670,7 @@ export async function fetchDiscoverData(): Promise<DiscoverPayload> {
   const [shelves, playlistRes, albumRes, artistRes, bhojpuriArtistRes] = await Promise.all([
     mapWithConcurrency(STATIC_DISCOVER_SEEDS, 4, async (seed) => ({
       ...seed,
-      tracks:
-        seed.kind === 'video'
-          ? await directDailymotionVideos(`${seed.query} video song`, 8, 4500)
-          : await directSongs(seed.query, 8, 4500),
+      tracks: await directSongs(seed.query, 8, 4500),
     })),
     directSaavn<{ results?: RawSaavnPlaylist[] }>(
       '/search/playlists?query=top%20hindi&limit=8',
@@ -1019,14 +1009,17 @@ export async function fetchMatchVideoData(
 export async function fetchMatchAudioData(
   title: string,
   artist: string,
-  duration = 0
+  duration = 0,
+  ytId = ''
 ): Promise<Track | null> {
   if (await isBackendAvailable()) {
     try {
       const res = await fetchWithTimeout(
         `/api/music/match-audio?title=${encodeURIComponent(title)}&artist=${encodeURIComponent(
           artist
-        )}&duration=${encodeURIComponent(String(Math.round(duration || 0)))}`,
+        )}&duration=${encodeURIComponent(String(Math.round(duration || 0)))}&ytId=${encodeURIComponent(
+          ytId
+        )}`,
         undefined,
         6500
       );
@@ -1058,16 +1051,28 @@ export async function fetchMatchAudioData(
       .trim()
       .toLowerCase();
 
+  const artistWords = new Set(
+    norm(artist)
+      .split(' ')
+      .filter((w) => w.length >= 2 && !STOP.has(w))
+  );
+  const isArtistOnly = (seg: string) => {
+    const sig = seg.split(' ').filter((w) => w.length >= 2 && !STOP.has(w));
+    return sig.length > 0 && artistWords.size > 0 && sig.every((t) => artistWords.has(t));
+  };
+
   const segments = decodeHtmlEntities(title)
     .split(/\s*[|]\s*|\s+[-–—]\s+/)
     .map((p) => norm(p.replace(/#/g, '')))
-    .filter((p) => p.length >= 3);
-  const querySeg = segments.find((s) => !/^video/.test(s)) || norm(title);
-  if (!querySeg) return null;
-
-  const songs = await directSongs(`${querySeg} ${artist}`.trim(), 8, 4500);
-  const querySig = querySeg.split(' ').filter((w) => w.length >= 2 && !STOP.has(w));
-  if (querySig.length === 0) return null;
+    .filter((p) => p.length >= 3 && !/^(full|official|4k|hd|video|song)/.test(p));
+  const nonArtistSegs = segments.filter((s) => !isArtistOnly(s));
+  const queries =
+    nonArtistSegs.length > 0
+      ? nonArtistSegs.slice(0, 3)
+      : segments.length > 0
+        ? segments.slice(0, 2)
+        : [norm(title)].filter(Boolean);
+  if (queries.length === 0) return null;
 
   const videoWords = new Set(
     norm(`${title} ${artist}`)
@@ -1075,18 +1080,33 @@ export async function fetchMatchAudioData(
       .filter((w) => w.length >= 3 && !STOP.has(w))
   );
 
-  for (const s of songs) {
-    const candSig = norm(s.title)
-      .split(' ')
-      .filter((w) => w.length >= 2 && !STOP.has(w));
-    if (candSig.length === 0) continue;
-    const candArtistWords = norm(s.artist)
-      .split(' ')
-      .filter((w) => w.length >= 3);
-    if (!candArtistWords.some((w) => videoWords.has(w))) continue;
-    const matched = querySig.filter((q) => candSig.includes(q)).length;
-    if (matched === querySig.length && matched / candSig.length >= 0.65) {
-      return s;
+  for (const querySeg of queries) {
+    const querySig = querySeg.split(' ').filter((w) => w.length >= 2 && !STOP.has(w));
+    if (querySig.length === 0) continue;
+
+    const [saavnWithArtist, audiusList] = await Promise.all([
+      directSongs(`${querySeg} ${artist}`.trim(), 8, 4500),
+      directAudiusSongs(querySeg, 4, 3500),
+    ]);
+    const saavnSongs =
+      saavnWithArtist.length > 0 ? saavnWithArtist : await directSongs(querySeg, 8, 4500);
+    const pool = [...saavnSongs, ...audiusList];
+
+    for (const s of pool) {
+      const candSig = norm(s.title)
+        .split(' ')
+        .filter((w) => w.length >= 2 && !STOP.has(w));
+      if (candSig.length === 0) continue;
+      const candArtistWords = norm(s.artist)
+        .split(' ')
+        .filter((w) => w.length >= 3);
+      const artistHit = candArtistWords.some((w) => videoWords.has(w));
+      const matched = querySig.filter((q) => candSig.includes(q)).length;
+      const exactTitle = norm(s.title) === querySeg && querySig.length >= 3;
+      if (!artistHit && !exactTitle) continue;
+      if (matched === querySig.length && matched / candSig.length >= 0.65) {
+        return s;
+      }
     }
   }
   return null;
@@ -1240,3 +1260,230 @@ export async function fetchLyricsData(track: Track): Promise<LyricsResponse> {
 
   return { synced: false, lines: [] };
 }
+
+export async function resolveExternalLinkData(
+  rawUrl: string
+): Promise<ResolvedLinkResponse> {
+  const cleanUrl = rawUrl.trim();
+  if (!cleanUrl) {
+    throw new Error('Please paste a valid song, video, or playlist link.');
+  }
+
+  if (await isBackendAvailable()) {
+    const res = await fetchWithTimeout(
+      `/api/music/resolve-link?url=${encodeURIComponent(cleanUrl)}`,
+      undefined,
+      9000
+    );
+    if (res.ok) {
+      return (await res.json()) as ResolvedLinkResponse;
+    }
+    const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+    if (errJson?.error) {
+      throw new Error(errJson.error);
+    }
+  }
+
+  // Client-side fallback for GitHub Pages / static hosting
+  let parsed: URL;
+  try {
+    parsed = new URL(cleanUrl.startsWith('http') ? cleanUrl : `https://${cleanUrl}`);
+  } catch {
+    throw new Error('Invalid link format.');
+  }
+  const host = parsed.hostname.toLowerCase();
+
+  // Dailymotion playlist or single video (CORS *)
+  if (host.includes('dailymotion.com') || host.includes('dai.ly')) {
+    const plMatch = parsed.pathname.match(/\/playlist\/([a-zA-Z0-9_-]+)/);
+    if (plMatch?.[1]) {
+      const plRes = await fetchWithTimeout(
+        `https://api.dailymotion.com/playlist/${encodeURIComponent(
+          plMatch[1]
+        )}/videos?fields=id,title,duration,owner.screenname,thumbnail_720_url,thumbnail_480_url,thumbnail_240_url,created_time,language&limit=30`,
+        undefined,
+        6000
+      );
+      if (plRes.ok) {
+        const json = (await plRes.json()) as {
+          list?: Array<{
+            id?: string;
+            title?: string;
+            duration?: number;
+            'owner.screenname'?: string;
+            thumbnail_720_url?: string;
+            thumbnail_480_url?: string;
+            thumbnail_240_url?: string;
+            language?: string;
+          }>;
+        };
+        const items: Track[] = (json.list || [])
+          .filter((v) => v.id && v.title)
+          .map((v) => ({
+            id: `dm-${v.id}`,
+            kind: 'video' as const,
+            title: decodeHtmlEntities(v.title || 'Music Video'),
+            artist: decodeHtmlEntities(v['owner.screenname'] || 'Music Video'),
+            album: 'Dailymotion Import',
+            year: '',
+            releaseDate: 'Full Video',
+            duration: Math.round(v.duration || 0),
+            language: v.language?.toUpperCase() || 'Video',
+            artwork: {
+              small: v.thumbnail_240_url || v.thumbnail_480_url || '',
+              medium: v.thumbnail_480_url || v.thumbnail_720_url || '',
+              large: v.thumbnail_720_url || v.thumbnail_480_url || '',
+            },
+            streams: [{ quality: 'Full Video', url: `dm-embed://${v.id}` }],
+          }));
+        if (items.length > 0) {
+          return {
+            kind: 'collection',
+            title: `Imported Dailymotion Collection (${items.length})`,
+            subtitle: 'Select any item below to watch ad-free or play in background',
+            items,
+          };
+        }
+      }
+    }
+
+    const vidId = host.includes('dai.ly')
+      ? parsed.pathname.replace(/^\/+/, '').split('/')[0]
+      : parsed.pathname.match(/\/video\/([a-zA-Z0-9_-]+)/)?.[1] || '';
+    if (vidId) {
+      const dmRes = await fetchWithTimeout(
+        `https://api.dailymotion.com/video/${encodeURIComponent(
+          vidId
+        )}?fields=id,title,duration,owner.screenname,thumbnail_720_url,thumbnail_480_url,thumbnail_240_url,language`,
+        undefined,
+        6000
+      );
+      if (dmRes.ok) {
+        const v = (await dmRes.json()) as {
+          id?: string;
+          title?: string;
+          duration?: number;
+          'owner.screenname'?: string;
+          thumbnail_720_url?: string;
+          thumbnail_480_url?: string;
+          thumbnail_240_url?: string;
+        };
+        if (v.id) {
+          const t: Track = {
+            id: `dm-${v.id}`,
+            kind: 'video',
+            title: decodeHtmlEntities(v.title || `Video (${v.id})`),
+            artist: decodeHtmlEntities(v['owner.screenname'] || 'Dailymotion'),
+            album: 'Imported Video Link',
+            year: '',
+            releaseDate: 'Linked Video',
+            duration: Math.round(v.duration || 0),
+            language: 'External Link',
+            artwork: {
+              small: v.thumbnail_240_url || v.thumbnail_480_url || '',
+              medium: v.thumbnail_480_url || v.thumbnail_720_url || '',
+              large: v.thumbnail_720_url || v.thumbnail_480_url || '',
+            },
+            streams: [{ quality: 'Full Video', url: `dm-embed://${v.id}` }],
+          };
+          return {
+            kind: 'single',
+            title: t.title,
+            subtitle: `${t.artist} · Ad-Free Link Playback`,
+            items: [t],
+          };
+        }
+      }
+    }
+  }
+
+  // YouTube video or playlist link
+  if (
+    host.includes('youtube.com') ||
+    host.includes('youtu.be') ||
+    host.includes('music.youtube.com')
+  ) {
+    const vid = host.includes('youtu.be')
+      ? parsed.pathname.replace(/^\/+/, '').split('/')[0] || ''
+      : parsed.searchParams.get('v') ||
+        parsed.pathname.split('/').filter(Boolean).find((_, idx, arr) =>
+          ['shorts', 'embed', 'live'].includes(arr[idx - 1] || '')
+        ) ||
+        '';
+    const listId = parsed.searchParams.get('list') || '';
+    if (vid) {
+      let title = `YouTube Video (${vid})`;
+      let artist = 'YouTube';
+      try {
+        const noembed = await fetchWithTimeout(
+          `https://noembed.com/embed?url=${encodeURIComponent(
+            `https://www.youtube.com/watch?v=${vid}`
+          )}`,
+          undefined,
+          4000
+        );
+        if (noembed.ok) {
+          const ne = (await noembed.json()) as { title?: string; author_name?: string };
+          if (ne.title) title = decodeHtmlEntities(ne.title);
+          if (ne.author_name) artist = decodeHtmlEntities(ne.author_name);
+        }
+      } catch {
+        // ignore metadata lookup failure
+      }
+      const ytTrack: Track = {
+        id: `yt-${vid}`,
+        kind: 'video',
+        title,
+        artist,
+        album: 'Imported Link',
+        year: '',
+        releaseDate: 'Ad-Free Link',
+        duration: 0,
+        language: 'External Link',
+        artwork: {
+          small: `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
+          medium: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+          large: `https://i.ytimg.com/vi/${vid}/hq720.jpg`,
+        },
+        streams: [{ quality: 'YouTube HD', url: `yt://${vid}` }],
+      };
+      return {
+        kind: 'single',
+        title: ytTrack.title,
+        subtitle: `${ytTrack.artist} · Ad-Free + Background Handoff Ready`,
+        items: [ytTrack],
+      };
+    }
+    if (listId) {
+      throw new Error(
+        'YouTube playlist links require the live Swara backend server (paste a single video link on static hosting).'
+      );
+    }
+  }
+
+  // Direct stream URL
+  const lowerPath = parsed.pathname.toLowerCase();
+  const isAudio = /\.(mp3|m4a|aac|wav|flac|ogg|opus)$/.test(lowerPath);
+  const rawName = decodeURIComponent(parsed.pathname.split('/').pop() || '') || 'Custom Stream';
+  const cleanName = rawName.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/[_-]+/g, ' ').trim();
+  const directTrack: Track = {
+    id: `link-${Date.now()}`,
+    kind: isAudio ? 'audio' : 'video',
+    title: cleanName || 'Linked Media Stream',
+    artist: isAudio ? 'Direct Audio Stream' : 'Direct Video Stream',
+    album: parsed.hostname,
+    year: new Date().getFullYear().toString(),
+    releaseDate: 'External Stream',
+    duration: 0,
+    language: isAudio ? 'Audio' : 'Video',
+    artwork: { small: '', medium: '', large: '' },
+    streams: [{ quality: isAudio ? '320kbps' : 'HD Video', url: parsed.toString() }],
+  };
+  return {
+    kind: 'single',
+    title: directTrack.title,
+    subtitle: `${parsed.hostname} · Direct Ad-Free Playback`,
+    items: [directTrack],
+  };
+}
+

@@ -1,5 +1,7 @@
 import { spawn } from 'child_process';
 import express from 'express';
+import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { Readable } from 'stream';
 import { fileURLToPath } from 'url';
@@ -1026,14 +1028,6 @@ const DISCOVER_SEEDS = [
     query: 'pawan singh khesari lal bhojpuri hits',
     kind: 'audio' as const,
   },
-  {
-    id: 'hd-music-videos',
-    title: 'Ad-Free Music Videos',
-    subtitle: 'Watch official music videos in clean, uninterrupted playback',
-    eraLabel: 'All Eras · Video',
-    query: 'bollywood hits',
-    kind: 'video' as const,
-  },
 ];
 
 async function createServer() {
@@ -1485,6 +1479,215 @@ async function createServer() {
     }
   });
 
+  const dmAudioCache = new Map<string, Promise<string | null>>();
+
+  async function ensureDailymotionM4aFile(dmId: string): Promise<string | null> {
+    const outPath = path.join(os.tmpdir(), `swara-dm-${dmId}.m4a`);
+    try {
+      const st = await fs.promises.stat(outPath);
+      if (st.size > 4096) return outPath;
+    } catch {
+      // not cached yet
+    }
+
+    const existing = dmAudioCache.get(dmId);
+    if (existing) return existing;
+
+    const job = (async (): Promise<string | null> => {
+      try {
+        const mediaUrl = await resolveDailymotionVariantUrl(dmId, 'lowest');
+        if (!mediaUrl) return null;
+        const tmpPath = `${outPath}.part-${Date.now()}`;
+        const ok = await new Promise<boolean>((resolve) => {
+          const ff = spawn('ffmpeg', [
+            '-y',
+            '-loglevel',
+            'error',
+            '-i',
+            mediaUrl,
+            '-vn',
+            '-c:a',
+            'copy',
+            '-bsf:a',
+            'aac_adtstoasc',
+            '-movflags',
+            '+faststart',
+            '-f',
+            'mp4',
+            tmpPath,
+          ]);
+          const killTimer = setTimeout(() => {
+            if (!ff.killed) ff.kill('SIGKILL');
+            resolve(false);
+          }, 25000);
+          ff.on('exit', (code) => {
+            clearTimeout(killTimer);
+            resolve(code === 0);
+          });
+          ff.on('error', () => {
+            clearTimeout(killTimer);
+            resolve(false);
+          });
+        });
+
+        if (ok) {
+          await fs.promises.rename(tmpPath, outPath).catch(() => {});
+          const st = await fs.promises.stat(outPath).catch(() => null);
+          if (st && st.size > 4096) {
+            setTimeout(() => {
+              fs.promises.unlink(outPath).catch(() => {});
+              dmAudioCache.delete(dmId);
+            }, 15 * 60 * 1000);
+            return outPath;
+          }
+        }
+        await fs.promises.unlink(tmpPath).catch(() => {});
+        return null;
+      } catch {
+        return null;
+      }
+    })();
+
+    dmAudioCache.set(dmId, job);
+    const resPath = await job;
+    if (!resPath) dmAudioCache.delete(dmId);
+    return resPath;
+  }
+
+  const ytAudioStreamCache = new Map<
+    string,
+    { url: string; mimeType: string; expiresAt: number }
+  >();
+
+  async function resolveYouTubeAudioStream(
+    ytId: string
+  ): Promise<{ url: string; mimeType: string } | null> {
+    const cached = ytAudioStreamCache.get(ytId);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { url: cached.url, mimeType: cached.mimeType };
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 5000);
+    try {
+      const r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent':
+            'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: 'ANDROID_VR',
+              clientVersion: '1.60.19',
+              deviceMake: 'Oculus',
+              deviceModel: 'Quest 3',
+              osName: 'Android',
+              osVersion: '12L',
+              hl: 'en',
+              gl: 'IN',
+            },
+          },
+          videoId: ytId,
+          contentCheckOk: true,
+          racyCheckOk: true,
+        }),
+      });
+      clearTimeout(timeout);
+      if (!r.ok) return null;
+
+      const data = (await r.json()) as {
+        playabilityStatus?: { status?: string };
+        streamingData?: {
+          adaptiveFormats?: Array<{
+            url?: string;
+            mimeType?: string;
+            bitrate?: number;
+          }>;
+        };
+      };
+      if (data?.playabilityStatus?.status !== 'OK') return null;
+
+      const audioFmts = (data.streamingData?.adaptiveFormats || []).filter(
+        (f) => f.url && (f.mimeType || '').startsWith('audio/')
+      );
+      if (audioFmts.length === 0) return null;
+
+      // Prefer audio/mp4 (AAC) for broad mobile Chrome & iOS Safari compatibility
+      const mp4Fmts = audioFmts
+        .filter((f) => (f.mimeType || '').includes('audio/mp4'))
+        .sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0));
+      const chosen = mp4Fmts[0] || audioFmts.sort((a, b) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+      if (!chosen?.url) return null;
+
+      const cleanMime = (chosen.mimeType || 'audio/mp4').split(';')[0].trim() || 'audio/mp4';
+      ytAudioStreamCache.set(ytId, {
+        url: chosen.url,
+        mimeType: cleanMime,
+        expiresAt: Date.now() + 25 * 60 * 1000,
+      });
+      return { url: chosen.url, mimeType: cleanMime };
+    } catch {
+      clearTimeout(timeout);
+      return null;
+    }
+  }
+
+  app.get('/api/music/yt-audio', async (req, res) => {
+    const ytId = String(req.query.id || '').trim();
+    if (!ytId || !/^[a-zA-Z0-9_-]{8,16}$/.test(ytId)) {
+      return res.status(400).send('Invalid video id.');
+    }
+
+    try {
+      const resolved = await resolveYouTubeAudioStream(ytId);
+      if (!resolved) {
+        return res.status(404).send('Direct audio stream unavailable.');
+      }
+
+      const headers: Record<string, string> = {
+        'User-Agent':
+          'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      };
+      if (typeof req.headers.range === 'string') {
+        headers.Range = req.headers.range;
+      }
+
+      const upstream = await fetch(resolved.url, { headers });
+      if (!upstream.ok || !upstream.body) {
+        return res.status(502).send('Upstream audio stream failed.');
+      }
+
+      res.status(upstream.status);
+      res.setHeader(
+        'Content-Type',
+        upstream.headers.get('content-type') || resolved.mimeType || 'audio/mp4'
+      );
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      const len = upstream.headers.get('content-length');
+      if (len) res.setHeader('Content-Length', len);
+      const cr = upstream.headers.get('content-range');
+      if (cr) res.setHeader('Content-Range', cr);
+
+      const nodeStream = Readable.fromWeb(
+        upstream.body as unknown as import('stream/web').ReadableStream
+      );
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+      });
+      res.on('close', () => {
+        nodeStream.destroy();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) res.status(502).send('YouTube audio proxy failed.');
+    }
+  });
+
   app.get('/api/music/hls-audio', async (req, res) => {
     const dmId = String(req.query.id || '').trim();
     if (!dmId || !/^[a-zA-Z0-9_-]+$/.test(dmId)) {
@@ -1496,12 +1699,50 @@ async function createServer() {
       Number.isFinite(rawStart) && rawStart > 0 ? Math.min(7200, Math.floor(rawStart)) : 0;
 
     try {
+      // Serve cached faststart M4A with full Range 206 immediately if already warmed
+      if (startSec === 0) {
+        const outPath = path.join(os.tmpdir(), `swara-dm-${dmId}.m4a`);
+        const stat = await fs.promises.stat(outPath).catch(() => null);
+        if (stat && stat.size > 4096) {
+          const total = stat.size;
+          const rangeHeader = req.headers.range;
+          res.setHeader('Content-Type', 'audio/mp4');
+          res.setHeader('Accept-Ranges', 'bytes');
+          res.setHeader('Cache-Control', 'public, max-age=900');
+
+          if (typeof rangeHeader === 'string') {
+            const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
+            if (match) {
+              const start = match[1] ? Number(match[1]) : 0;
+              const end = match[2] ? Math.min(total - 1, Number(match[2])) : total - 1;
+              if (Number.isFinite(start) && Number.isFinite(end) && start <= end && start < total) {
+                res.status(206);
+                res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+                res.setHeader('Content-Length', String(end - start + 1));
+                const stream = fs.createReadStream(outPath, { start, end });
+                res.on('close', () => stream.destroy());
+                stream.pipe(res);
+                return;
+              }
+            }
+          }
+
+          res.setHeader('Content-Length', String(total));
+          const stream = fs.createReadStream(outPath);
+          res.on('close', () => stream.destroy());
+          stream.pipe(res);
+          return;
+        }
+        // Warm rangeable cache in background without delaying instant first-byte playback
+        void ensureDailymotionM4aFile(dmId);
+      }
+
       const mediaUrl = await resolveDailymotionVariantUrl(dmId, 'lowest');
       if (!mediaUrl) {
         return res.status(404).send('Audio stream not available.');
       }
 
-      res.setHeader('Content-Type', 'audio/aac');
+      res.setHeader('Content-Type', 'audio/mp4');
       res.setHeader('Cache-Control', 'no-store');
 
       const ffArgs = [
@@ -1518,8 +1759,12 @@ async function createServer() {
         '-vn',
         '-c:a',
         'copy',
+        '-bsf:a',
+        'aac_adtstoasc',
+        '-movflags',
+        'frag_keyframe+empty_moov+default_base_moof',
         '-f',
-        'adts',
+        'mp4',
         'pipe:1',
       ];
 
@@ -1537,6 +1782,282 @@ async function createServer() {
       req.on('close', cleanup);
     } catch {
       if (!res.headersSent) res.status(502).send('Audio stream extraction failed.');
+    }
+  });
+
+  app.get('/api/music/resolve-link', async (req, res) => {
+    const rawUrl = String(req.query.url || '').trim();
+    if (!rawUrl) {
+      return res.status(400).json({ error: 'Link is required.' });
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`);
+    } catch {
+      return res.status(400).json({ error: 'Invalid link format.' });
+    }
+
+    const host = parsed.hostname.toLowerCase();
+
+    const extractYtVideoId = (u: URL): string => {
+      if (u.hostname.toLowerCase().includes('youtu.be')) {
+        return u.pathname.replace(/^\/+/, '').split('/')[0] || '';
+      }
+      if (u.searchParams.get('v')) return u.searchParams.get('v') || '';
+      const segs = u.pathname.split('/').filter(Boolean);
+      const markerIdx = segs.findIndex((s) => s === 'shorts' || s === 'embed' || s === 'live');
+      if (markerIdx !== -1 && segs[markerIdx + 1]) return segs[markerIdx + 1];
+      return '';
+    };
+
+    try {
+      // 1. YouTube Playlist or Video Link
+      if (
+        host.includes('youtube.com') ||
+        host.includes('youtu.be') ||
+        host.includes('music.youtube.com')
+      ) {
+        const listId = parsed.searchParams.get('list') || '';
+        const videoId = extractYtVideoId(parsed);
+
+        const items: NormalizedTrack[] = [];
+        let plTitle = 'Imported YouTube Playlist';
+
+        if (listId && (/^[a-zA-Z0-9_-]{8,}$/.test(listId))) {
+          try {
+            const feedRes = await fetch(
+              `https://www.youtube.com/feeds/videos.xml?playlist_id=${encodeURIComponent(listId)}`,
+              { headers: { 'User-Agent': 'SwaraMusicPlayer/1.0' } }
+            );
+            if (feedRes.ok) {
+              const xml = await feedRes.text();
+              const feedTitleMatch = xml.match(/<feed[\s\S]*?<title>([\s\S]*?)<\/title>/);
+              if (feedTitleMatch?.[1]) plTitle = decodeEntities(feedTitleMatch[1].trim());
+              const entryMatches = xml.match(/<entry>[\s\S]*?<\/entry>/g) || [];
+              for (const entry of entryMatches.slice(0, 25)) {
+                const vidM = entry.match(/<yt:videoId>([^<]+)<\/yt:videoId>/);
+                const tM = entry.match(/<title>([\s\S]*?)<\/title>/);
+                const aM = entry.match(/<author>\s*<name>([\s\S]*?)<\/name>/);
+                const thumbM = entry.match(/<media:thumbnail[^>]*url="([^"]+)"/);
+                if (vidM?.[1] && tM?.[1]) {
+                  const id = vidM[1].trim();
+                  items.push({
+                    id: `yt-${id}`,
+                    kind: 'video',
+                    title: decodeEntities(tM[1].trim()),
+                    artist: decodeEntities(aM?.[1]?.trim() || 'YouTube'),
+                    album: plTitle,
+                    year: '',
+                    releaseDate: 'Linked Stream',
+                    duration: 0,
+                    language: 'External Link',
+                    artwork: {
+                      small: `https://i.ytimg.com/vi/${id}/mqdefault.jpg`,
+                      medium: thumbM?.[1] || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+                      large: `https://i.ytimg.com/vi/${id}/hq720.jpg`,
+                    },
+                    streams: [{ quality: 'YouTube HD', url: `yt://${id}` }],
+                  });
+                }
+              }
+            }
+          } catch {
+            // fall through to HTML scrape or single video
+          }
+
+          if (items.length === 0) {
+            try {
+              const plHtmlRes = await fetch(
+                `https://www.youtube.com/playlist?list=${encodeURIComponent(listId)}`,
+                {
+                  headers: {
+                    'User-Agent':
+                      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+                    'Accept-Language': 'en-US,en;q=0.9',
+                  },
+                }
+              );
+              if (plHtmlRes.ok) {
+                const html = await plHtmlRes.text();
+                const plHeaderMatch = html.match(
+                  /"playlistHeaderRenderer":\{[\s\S]*?"title":\{"simpleText":"([^"]+)"\}/
+                );
+                if (plHeaderMatch?.[1]) {
+                  plTitle = decodeEntities(plHeaderMatch[1]);
+                }
+                const rendererRe =
+                  /"playlistVideoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})"[\s\S]*?"title":\{"runs":\[\{"text":"([^"]+)"\}\][\s\S]*?"shortBylineText":\{"runs":\[\{"text":"([^"]+)"/g;
+                let m: RegExpExecArray | null;
+                while ((m = rendererRe.exec(html)) !== null && items.length < 30) {
+                  const id = m[1];
+                  if (items.some((x) => x.id === `yt-${id}`)) continue;
+                  items.push({
+                    id: `yt-${id}`,
+                    kind: 'video',
+                    title: decodeEntities(m[2]),
+                    artist: decodeEntities(m[3] || 'YouTube'),
+                    album: plTitle,
+                    year: '',
+                    releaseDate: 'Linked Stream',
+                    duration: 0,
+                    language: 'External Link',
+                    artwork: {
+                      small: `https://i.ytimg.com/vi/${id}/mqdefault.jpg`,
+                      medium: `https://i.ytimg.com/vi/${id}/hqdefault.jpg`,
+                      large: `https://i.ytimg.com/vi/${id}/hq720.jpg`,
+                    },
+                    streams: [{ quality: 'YouTube HD', url: `yt://${id}` }],
+                  });
+                }
+              }
+            } catch {
+              // ignore HTML scrape errors
+            }
+          }
+        }
+
+        if (videoId && !items.some((x) => x.id === `yt-${videoId}`)) {
+          let title = `Video (${videoId})`;
+          let artist = 'YouTube';
+          let thumb = `https://i.ytimg.com/vi/${videoId}/hq720.jpg`;
+          try {
+            const oeRes = await fetch(
+              `https://www.youtube.com/oembed?url=${encodeURIComponent(
+                `https://www.youtube.com/watch?v=${videoId}`
+              )}&format=json`
+            );
+            if (oeRes.ok) {
+              const oe = (await oeRes.json()) as {
+                title?: string;
+                author_name?: string;
+                thumbnail_url?: string;
+              };
+              if (oe.title) title = decodeEntities(oe.title);
+              if (oe.author_name) artist = decodeEntities(oe.author_name);
+              if (oe.thumbnail_url) thumb = oe.thumbnail_url;
+            }
+          } catch {
+            // keep defaults
+          }
+
+          items.unshift({
+            id: `yt-${videoId}`,
+            kind: 'video',
+            title,
+            artist,
+            album: 'Imported Video Link',
+            year: '',
+            releaseDate: 'Linked Stream',
+            duration: 0,
+            language: 'External Link',
+            artwork: {
+              small: `https://i.ytimg.com/vi/${videoId}/mqdefault.jpg`,
+              medium: thumb,
+              large: thumb,
+            },
+            streams: [{ quality: 'YouTube HD', url: `yt://${videoId}` }],
+          });
+        }
+
+        if (items.length === 0) {
+          return res.status(404).json({ error: 'Could not extract items from this YouTube link.' });
+        }
+
+        return res.json({
+          kind: items.length > 1 || (listId && !videoId) ? 'collection' : 'single',
+          title: items.length > 1 ? plTitle : items[0].title,
+          subtitle:
+            items.length > 1
+              ? `${items.length} ad-free tracks imported · Select any to watch or play in background`
+              : `${items[0].artist} · Ad-free + Screen-Off Background Ready`,
+          items,
+        });
+      }
+
+      // 2. Dailymotion Playlist or Video Link
+      if (host.includes('dailymotion.com') || host.includes('dai.ly')) {
+        const plMatch = parsed.pathname.match(/\/playlist\/([a-zA-Z0-9_-]+)/);
+        if (plMatch?.[1]) {
+          const plId = plMatch[1];
+          const plRes = await fetch(
+            `https://api.dailymotion.com/playlist/${encodeURIComponent(
+              plId
+            )}/videos?fields=id,title,duration,owner.screenname,thumbnail_720_url,thumbnail_480_url,thumbnail_240_url,created_time,language&limit=30`,
+            { headers: { 'User-Agent': 'SwaraMusicPlayer/1.0' } }
+          );
+          if (plRes.ok) {
+            const json = (await plRes.json()) as { list?: RawDailymotionVideo[] };
+            const items = (json.list || [])
+              .map(normalizeDailymotionVideo)
+              .filter((t): t is NormalizedTrack => t !== null);
+            if (items.length > 0) {
+              return res.json({
+                kind: 'collection',
+                title: `Dailymotion Collection (${items.length})`,
+                subtitle: 'Every item supports full video + screen-off background audio',
+                items,
+              });
+            }
+          }
+        }
+
+        const vidMatch =
+          host.includes('dai.ly')
+            ? parsed.pathname.replace(/^\/+/, '').split('/')[0]
+            : parsed.pathname.match(/\/video\/([a-zA-Z0-9_-]+)/)?.[1] || '';
+        if (vidMatch) {
+          const dmRes = await fetch(
+            `https://api.dailymotion.com/video/${encodeURIComponent(
+              vidMatch
+            )}?fields=id,title,duration,owner.screenname,thumbnail_720_url,thumbnail_480_url,thumbnail_240_url,created_time,language`,
+            { headers: { 'User-Agent': 'SwaraMusicPlayer/1.0' } }
+          );
+          if (dmRes.ok) {
+            const raw = (await dmRes.json()) as RawDailymotionVideo;
+            const norm = normalizeDailymotionVideo(raw);
+            if (norm) {
+              return res.json({
+                kind: 'single',
+                title: norm.title,
+                subtitle: `${norm.artist} · Full Video & Background Audio Ready`,
+                items: [norm],
+              });
+            }
+          }
+        }
+
+        return res.status(404).json({ error: 'Dailymotion video/playlist unavailable.' });
+      }
+
+      // 3. Direct Audio / Video / HLS URL
+      const lowerPath = parsed.pathname.toLowerCase();
+      const isDirectAudio = /\.(mp3|m4a|aac|wav|flac|ogg|opus)$/.test(lowerPath);
+      const rawName = decodeURIComponent(parsed.pathname.split('/').pop() || '') || 'Custom Stream';
+      const cleanName = rawName.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/[_-]+/g, ' ').trim();
+
+      const directTrack: NormalizedTrack = {
+        id: `link-${Date.now()}`,
+        kind: isDirectAudio ? 'audio' : 'video',
+        title: cleanName || 'Linked Media Stream',
+        artist: isDirectAudio ? 'Direct Audio Stream' : 'Direct Video Stream',
+        album: parsed.hostname,
+        year: new Date().getFullYear().toString(),
+        releaseDate: 'External Stream',
+        duration: 0,
+        language: isDirectAudio ? 'Audio' : 'Video',
+        artwork: { small: '', medium: '', large: '' },
+        streams: [{ quality: isDirectAudio ? '320kbps' : 'HD Video', url: parsed.toString() }],
+      };
+
+      return res.json({
+        kind: 'single',
+        title: directTrack.title,
+        subtitle: `${parsed.hostname} · Direct Ad-Free Playback`,
+        items: [directTrack],
+      });
+    } catch {
+      return res.status(502).json({ error: 'Could not resolve link.' });
     }
   });
 
@@ -1879,8 +2400,9 @@ async function createServer() {
   app.get('/api/music/match-audio', async (req, res) => {
     const rawTitle = String(req.query.title || '').trim();
     const rawArtist = String(req.query.artist || '').trim();
+    const rawYtId = String(req.query.ytId || '').trim();
     const duration = Number(req.query.duration) || 0;
-    if (!rawTitle) {
+    if (!rawTitle && !rawYtId) {
       return res.json({ track: null });
     }
 
@@ -1888,10 +2410,7 @@ async function createServer() {
       'song', 'songs', 'video', 'videos', 'official', 'music', 'audio', 'full',
       'hd', '4k', '1080p', '720p', 'lyric', 'lyrics', 'lyrical', 'ft', 'feat',
       'featuring', 'new', 'superhit', 'hit', 'hits', 'latest', 'trending',
-      'bhojpuri', 'hindi', 'punjabi', 'pawan', 'singh', 'khesari', 'lal', 'yadav',
-      'shilpi', 'raj', 'arijit', 'chand', 'jee', 'ji', 'mani', 'meraj', 'pramod',
-      'premi', 'ritesh', 'pandey', 'neelkamal', 'dinesh', 'nirahua', 'kajal',
-      'raghwani', 'amrapali', 'vannu', 'great', 'trimurti', 'tips', 'world',
+      'bhojpuri', 'hindi', 'punjabi', 'trimurti', 'tips', 'world',
       'wave', 'tseries', 'series', 'saregama', 'zee', 'worldwide', 'records',
       '2022', '2023', '2024', '2025', '2026', 'ke', 'ka', 'ki', 'ko', 'me',
       'se', 'pe', 'hai', 'ho', 'the', 'and', 'with',
@@ -1917,6 +2436,25 @@ async function createServer() {
       return n.split(' ').filter((w) => w.length >= 2 && !AUDIO_MATCH_STOP.has(w));
     };
 
+    const artistClean = normAudioText(rawArtist.split(/,|&|\//)[0] || '');
+    const allArtistWords = new Set(
+      normAudioText(rawArtist)
+        .split(' ')
+        .filter((w) => w.length >= 2 && !AUDIO_MATCH_STOP.has(w))
+    );
+
+    const isArtistOnlySegment = (seg: string): boolean => {
+      const sig = extractSignificantTokens(seg);
+      if (sig.length === 0 || allArtistWords.size === 0) return false;
+      if (sig.every((t) => allArtistWords.has(t))) return true;
+      // Also detect collaborator-credit prefixes like "Martin Garrix & Arijit Singh" when artistClean is contained
+      const artistLead = artistClean.split(' ')[0] || '';
+      if (artistLead.length >= 3 && seg.includes(artistClean) && sig.length <= 5) {
+        return true;
+      }
+      return false;
+    };
+
     // Extract candidate song-title segments cleanly without discarding text after "|"
     const rawParts = decodeEntities(rawTitle)
       .replace(/@\S+/g, ' ')
@@ -1925,14 +2463,14 @@ async function createServer() {
       .map((part) =>
         part
           .replace(/#/g, '')
-          .replace(/\b(full\s*video|official\s*video|4k\s*video|hd\s*video|superhit\s*song|new\s*bhojpuri\s*song(\s*\d{4})?|bhojpuri\s*song(\s*\d{4})?|song\s*\d{4}|ft\.?\s*.*)\b/gi, ' ')
+          .replace(/\b(full\s*video|official\s*video|official\s*music\s*video|video\s*oficial|4k\s*video|hd\s*video|superhit\s*song|new\s*bhojpuri\s*song(\s*\d{4})?|bhojpuri\s*song(\s*\d{4})?|song\s*\d{4}|ft\.?\s*.*)\b/gi, ' ')
           .replace(/\s+/g, ' ')
           .trim()
       )
       .filter((part) => part.length >= 3);
 
     const romanSegments = rawParts.filter((p) => !/[\u0900-\u097F]/.test(p));
-    const candidateSegments = Array.from(
+    const allSegments = Array.from(
       new Set([
         ...romanSegments,
         ...rawParts.map((p) => devanagariToLatin(p)),
@@ -1941,19 +2479,19 @@ async function createServer() {
       .map((s) => normAudioText(s))
       .filter((s) => s.length >= 3 && extractSignificantTokens(s).length >= 1);
 
-    const artistClean = normAudioText(rawArtist.split(/,|&|\//)[0] || '');
-    const artistTokens = artistClean.split(' ').filter((w) => w.length >= 2);
-    const allContextNorm = normAudioText(`${rawTitle} ${rawArtist}`);
+    const nonArtistSegments = allSegments.filter((s) => !isArtistOnlySegment(s));
+    const candidateSegments =
+      nonArtistSegments.length > 0 ? nonArtistSegments : allSegments;
 
     const searchQueries: string[] = [];
-    for (const seg of [...candidateSegments].reverse()) {
+    for (const seg of candidateSegments) {
       const sig = extractSignificantTokens(seg);
       if (sig.length === 0) continue;
-      if (!searchQueries.includes(seg)) searchQueries.push(seg);
       const qWithArtist = `${seg} ${artistClean}`.trim();
       if (artistClean && !searchQueries.includes(qWithArtist)) {
         searchQueries.push(qWithArtist);
       }
+      if (!searchQueries.includes(seg)) searchQueries.push(seg);
       if (searchQueries.length >= 4) break;
     }
     if (searchQueries.length === 0) {
@@ -1971,18 +2509,17 @@ async function createServer() {
         )
       );
       const candidates = dedupeTracks(batches.flat());
-      if (candidates.length === 0) return res.json({ track: null });
 
       let bestTrack: NormalizedTrack | null = null;
       let bestScore = -1;
       const remixRe = /\b(lofi|lo-fi|remix|dance\s*mix|club\s*mix|party\s*mix|dj\s*mix|mix|slowed|reverb|cover|unplugged|8d|karaoke|instrumental|mashup)\b/i;
       const videoIsRemix = remixRe.test(rawTitle);
 
-      // Build word set from video title + channel/artist (excluding generic words) to verify the ACTUAL singer
+      // Build word set from video title + channel/artist (excluding generic label words)
       const videoWords = new Set(
         normAudioText(`${rawTitle} ${rawArtist}`)
           .split(' ')
-          .filter((w) => w.length >= 3 && !new Set(['video', 'song', 'songs', 'official', 'music', 'audio', 'full', 'new', 'bhojpuri', 'hindi', 'superhit', 'trimurti', 'tips', 'world', 'wave', 'records']).has(w))
+          .filter((w) => w.length >= 2 && !AUDIO_MATCH_STOP.has(w))
       );
 
       for (const cand of candidates) {
@@ -1991,13 +2528,11 @@ async function createServer() {
         const candArtistNorm = normAudioText(cand.artist);
         if (!candTitleNorm || candTitleSig.length === 0) continue;
 
-        // Require at least one actual artist name token from the audio track to appear in video title/artist
         const candArtistWords = candArtistNorm
           .split(' ')
           .filter((w) => w.length >= 3 && !new Set(['feat', 'various', 'artists', 'unknown', 'official', 'music', 'records']).has(w));
         const candArtistMatchedInVideo =
           candArtistWords.length > 0 && candArtistWords.some((w) => videoWords.has(w));
-        if (!candArtistMatchedInVideo) continue;
 
         let segBestScore = -1;
         for (const segNorm of candidateSegments) {
@@ -2023,7 +2558,10 @@ async function createServer() {
           const reqAllMatched =
             segSig.length <= 3 ? matchedSeg === segSig.length : segRatio >= 0.8;
 
-          // Strict verification gate: full title match + actual artist verified in video metadata
+          // Allow exact multi-word title matches even if uploaded by a label channel instead of singer name
+          const strongExactMultiWord = exactMatch && segSig.length >= 3 && candRatio >= 0.85;
+          if (!candArtistMatchedInVideo && !strongExactMultiWord) continue;
+
           const passes =
             (exactMatch && segSig.length >= 1) ||
             (reqAllMatched && candRatio >= 0.65) ||
@@ -2032,7 +2570,7 @@ async function createServer() {
           if (!passes) continue;
 
           let s = 0;
-          if (exactMatch) s += 130;
+          if (exactMatch) s += 140;
           else if (phraseMatch) s += 75;
           s += Math.round(segRatio * 55 + candRatio * 45);
           const artistOverlapCount = candArtistWords.filter((w) => videoWords.has(w)).length;
@@ -2055,7 +2593,90 @@ async function createServer() {
         }
       }
 
-      res.json({ track: bestScore >= 165 ? bestTrack : null });
+      if (bestScore >= 165 && bestTrack) {
+        return res.json({ track: bestTrack });
+      }
+
+      // Layer 2: Direct YouTube HTML5 <audio> extraction if ytId was passed & streamable
+      if (rawYtId && /^[a-zA-Z0-9_-]{8,16}$/.test(rawYtId)) {
+        const ytDirect = await resolveYouTubeAudioStream(rawYtId).catch(() => null);
+        if (ytDirect) {
+          return res.json({
+            track: {
+              id: `yt-audio-${rawYtId}`,
+              kind: 'audio',
+              title: rawTitle || `Audio (${rawYtId})`,
+              artist: rawArtist || 'YouTube Audio',
+              album: 'Background Audio Stream',
+              year: '',
+              releaseDate: 'Background Audio',
+              duration,
+              language: 'Audio',
+              artwork: {
+                small: `https://i.ytimg.com/vi/${rawYtId}/mqdefault.jpg`,
+                medium: `https://i.ytimg.com/vi/${rawYtId}/hqdefault.jpg`,
+                large: `https://i.ytimg.com/vi/${rawYtId}/hq720.jpg`,
+              },
+              streams: [
+                {
+                  quality: '160kbps AAC',
+                  url: `/api/music/yt-audio?id=${encodeURIComponent(rawYtId)}`,
+                },
+              ],
+            },
+          });
+        }
+      }
+
+      // Layer 3: Dailymotion seekable M4A fallback via /api/music/hls-audio (strict song-title verification)
+      const dmCandidates = await fetchFullVideosFromDailymotion(
+        searchQueries[0] || normAudioText(rawTitle),
+        6
+      ).catch(() => [] as NormalizedTrack[]);
+
+      for (const dm of dmCandidates) {
+        const dmSig = extractSignificantTokens(dm.title);
+        if (dmSig.length === 0) continue;
+        if (!videoIsRemix && remixRe.test(dm.title)) continue;
+        for (const segNorm of candidateSegments) {
+          if (isArtistOnlySegment(segNorm)) continue;
+          const segSig = extractSignificantTokens(segNorm);
+          if (segSig.length === 0) continue;
+          const overlap = segSig.filter((st) =>
+            dmSig.some(
+              (dt) =>
+                dt === st ||
+                (st.length >= 4 && dt.length >= 4 && (dt.startsWith(st) || st.startsWith(dt)))
+            )
+          ).length;
+          const segRatio = overlap / segSig.length;
+          const dmRatio = overlap / dmSig.length;
+          const artistHit =
+            !artistClean ||
+            normAudioText(`${dm.title} ${dm.artist}`).includes(artistClean.split(' ')[0] || '');
+          const durOk =
+            duration <= 0 || dm.duration <= 0 || Math.abs(dm.duration - duration) <= 40;
+          const exactSeg = normAudioText(dm.title) === segNorm;
+          if ((exactSeg || (segRatio >= 0.85 && dmRatio >= 0.55)) && artistHit && durOk) {
+            const dmId = dm.id.replace(/^dm-/, '');
+            return res.json({
+              track: {
+                ...dm,
+                id: `dm-audio-${dmId}`,
+                kind: 'audio',
+                streams: [
+                  {
+                    quality: '160kbps M4A',
+                    url: `/api/music/hls-audio?id=${encodeURIComponent(dmId)}&start=0`,
+                  },
+                ],
+              },
+            });
+          }
+        }
+      }
+
+      res.json({ track: null });
     } catch {
       res.json({ track: null });
     }
@@ -2072,18 +2693,6 @@ async function createServer() {
           Promise.all(
             DISCOVER_SEEDS.map(async (seed) => {
               try {
-                if (seed.kind === 'video') {
-                  const dm = await fetchFullVideosFromDailymotion(
-                    `${seed.query} full video song`,
-                    8
-                  );
-                  if (dm.length >= 4) return { ...seed, tracks: dm };
-                  const yt = await fetchVideosFromYouTube(
-                    `${seed.query} official video song`,
-                    8
-                  ).catch(() => ({ videos: [] as NormalizedTrack[] }));
-                  return { ...seed, tracks: dedupeTracks([...dm, ...yt.videos]).slice(0, 8) };
-                }
                 const tracks = await fetchSongsFromUpstream(seed.query, 1, 8);
                 return { ...seed, tracks };
               } catch {

@@ -2,33 +2,24 @@ import { useEffect, useRef, useState, type MutableRefObject, type RefObject } fr
 import {
   ChevronDown,
   FileText,
-  Headphones,
+  Film,
   Heart,
+  ListMusic,
   Loader2,
-  Maximize2,
   Mic2,
   Music,
   Pause,
   PictureInPicture2,
   Play,
-  Power,
   Repeat,
   Repeat1,
   Shuffle,
   SkipBack,
   SkipForward,
-  Smartphone,
-  Video,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type {
-  AudioQuality,
-  BackgroundAudioCapability,
-  BackgroundVideoMode,
-  RepeatMode,
-  Track,
-} from '../types/music';
+import type { AudioQuality, RepeatMode, Track } from '../types/music';
 import { formatDuration } from '../utils/format';
 import { ArtworkImage } from './ArtworkImage';
 import { LyricsPanel } from './LyricsPanel';
@@ -105,8 +96,7 @@ function ensureYouTubeIframeApi(): Promise<void> {
 interface NowPlayingSheetProps {
   open: boolean;
   track: Track | null;
-  videoRef: RefObject<HTMLVideoElement | null>;
-  videoUrl: string;
+  streamUrl: string;
   isPlaying: boolean;
   isBuffering: boolean;
   currentTime: number;
@@ -117,6 +107,11 @@ interface NowPlayingSheetProps {
   volume: number;
   isMuted: boolean;
   isFavorite: boolean;
+  queue?: Track[];
+  videoRef?: RefObject<HTMLVideoElement | null>;
+  isVideoAudioOnly?: boolean;
+  onToggleVideoAudioOnly?: () => void;
+  onPlayQueueItem?: (track: Track, index: number) => void;
   onClose: () => void;
   onTogglePlay: () => void;
   onPrev: () => void;
@@ -129,29 +124,13 @@ interface NowPlayingSheetProps {
   onToggleMute: () => void;
   onToggleFavorite: () => void;
   onOpenArtist?: (artistId: string, artistName: string) => void;
-  onWatchVideo?: (track: Track) => void;
-  onSwitchToAudio?: (track: Track) => void;
-  visualMode?: boolean;
-  onExitVisualMode?: () => void;
-  videoMuted?: boolean;
-  playbackRate?: number;
-  onPlaybackRateChange?: (rate: number) => void;
-  onVideoTimeUpdate: () => void;
-  onVideoLoadedMetadata: () => void;
-  onVideoCanPlay?: () => void;
-  onVideoEnded: () => void;
-  onVideoPlayState: (playing: boolean) => void;
-  onVideoWaiting: (waiting: boolean) => void;
   ytControlRef?: MutableRefObject<YouTubePlayerControls | null>;
   dmControlRef?: MutableRefObject<YouTubePlayerControls | null>;
   onYtTimeUpdate?: (current: number, dur: number) => void;
-  bgAudioSynced?: boolean;
-  bgVideoMode?: BackgroundVideoMode;
-  onChangeBgVideoMode?: (mode: BackgroundVideoMode) => void;
-  bgAudioCapability?: BackgroundAudioCapability;
-  onToggleVideoAudioOnly?: () => void;
-  audioOnlyVideo?: boolean;
-  onShowVideoStage?: () => void;
+  onEmbedLoaded?: () => void;
+  onEmbedEnded?: () => void;
+  onEmbedPlayState?: (playing: boolean) => void;
+  onEmbedWaiting?: (waiting: boolean) => void;
 }
 
 const QUALITIES: AudioQuality[] = ['320kbps', '160kbps', '96kbps'];
@@ -159,8 +138,7 @@ const QUALITIES: AudioQuality[] = ['320kbps', '160kbps', '96kbps'];
 export function NowPlayingSheet({
   open,
   track,
-  videoRef,
-  videoUrl,
+  streamUrl,
   isPlaying,
   isBuffering,
   currentTime,
@@ -171,6 +149,11 @@ export function NowPlayingSheet({
   volume,
   isMuted,
   isFavorite,
+  queue = [],
+  videoRef,
+  isVideoAudioOnly = false,
+  onToggleVideoAudioOnly,
+  onPlayQueueItem,
   onClose,
   onTogglePlay,
   onPrev,
@@ -183,69 +166,57 @@ export function NowPlayingSheet({
   onToggleMute,
   onToggleFavorite,
   onOpenArtist,
-  onWatchVideo,
-  onSwitchToAudio,
-  visualMode = false,
-  onExitVisualMode,
-  videoMuted = false,
-  playbackRate = 1,
-  onPlaybackRateChange,
-  onVideoTimeUpdate,
-  onVideoLoadedMetadata,
-  onVideoCanPlay,
-  onVideoEnded,
-  onVideoPlayState,
-  onVideoWaiting,
   ytControlRef,
   dmControlRef,
   onYtTimeUpdate,
-  bgAudioSynced = false,
-  bgVideoMode = 'always',
-  onChangeBgVideoMode,
-  bgAudioCapability = 'none',
-  onToggleVideoAudioOnly,
-  audioOnlyVideo = false,
-  onShowVideoStage,
+  onEmbedLoaded,
+  onEmbedEnded,
+  onEmbedPlayState,
+  onEmbedWaiting,
 }: NowPlayingSheetProps) {
-  const cinemaStageRef = useRef<HTMLDivElement | null>(null);
   const ytContainerRef = useRef<HTMLDivElement | null>(null);
   const ytPlayerRef = useRef<YTPlayerInstance | null>(null);
   const loadedYtIdRef = useRef<string>('');
   const dmIframeRef = useRef<HTMLIFrameElement | null>(null);
   const dmTimeRef = useRef({ cur: 0, dur: 0 });
   const [showDesktopLyrics, setShowDesktopLyrics] = useState(true);
-  const [mobileAudioView, setMobileAudioView] = useState<'media' | 'lyrics'>('media');
+  const [desktopSideTab, setDesktopSideTab] = useState<'lyrics' | 'playlist'>('lyrics');
+  const [mobileAudioView, setMobileAudioView] = useState<'media' | 'lyrics' | 'playlist'>('media');
 
   const callbacksRef = useRef({
-    onVideoEnded,
-    onVideoPlayState,
-    onVideoWaiting,
-    onVideoLoadedMetadata,
-    onVideoCanPlay,
+    onEmbedEnded,
+    onEmbedPlayState,
+    onEmbedWaiting,
+    onEmbedLoaded,
     onYtTimeUpdate,
     volume,
     isMuted,
-    playbackRate,
+    isVideoAudioOnly,
   });
   callbacksRef.current = {
-    onVideoEnded,
-    onVideoPlayState,
-    onVideoWaiting,
-    onVideoLoadedMetadata,
-    onVideoCanPlay,
+    onEmbedEnded,
+    onEmbedPlayState,
+    onEmbedWaiting,
+    onEmbedLoaded,
     onYtTimeUpdate,
     volume,
     isMuted,
-    playbackRate,
+    isVideoAudioOnly,
   };
 
-  const isVideo = track?.kind === 'video';
-  const isYoutube = Boolean(isVideo && videoUrl.startsWith('yt://'));
-  const ytId = isYoutube ? videoUrl.slice(5) : '';
-  const isDmEmbed = Boolean(isVideo && videoUrl.startsWith('dm-embed://'));
-  const dmEmbedId = isDmEmbed ? videoUrl.slice(11) : '';
+  const isYoutube = streamUrl.startsWith('yt://');
+  const ytId = isYoutube ? streamUrl.slice(5) : '';
+  const isDmEmbed = streamUrl.startsWith('dm-embed://');
+  const dmEmbedId = isDmEmbed ? streamUrl.slice(11) : '';
 
-  // Mount & reuse YouTube IFrame Player API cleanly
+  useEffect(() => {
+    const vid = videoRef?.current as (HTMLVideoElement & { autoPictureInPicture?: boolean }) | null;
+    if (vid && 'autoPictureInPicture' in vid) {
+      vid.autoPictureInPicture = true;
+    }
+  }, [videoRef, streamUrl]);
+
+  // Invisible audio-only YouTube bridge when a pasted YouTube link has no direct MP3/AAC source
   useEffect(() => {
     if (!isYoutube || !ytId) {
       if (ytPlayerRef.current) {
@@ -278,6 +249,9 @@ export function NowPlayingSheet({
     if (ytPlayerRef.current && loadedYtIdRef.current !== ytId) {
       loadedYtIdRef.current = ytId;
       ytPlayerRef.current.loadVideoById?.(ytId);
+      if (callbacksRef.current.isVideoAudioOnly || document.hidden) {
+        ytPlayerRef.current.pauseVideo?.();
+      }
       bindControls(ytPlayerRef.current);
       return;
     }
@@ -301,8 +275,8 @@ export function NowPlayingSheet({
         width: '100%',
         height: '100%',
         playerVars: {
-          autoplay: 1,
-          controls: 1,
+          autoplay: callbacksRef.current.isVideoAudioOnly || document.hidden ? 0 : 1,
+          controls: 0,
           rel: 0,
           modestbranding: 1,
           playsinline: 1,
@@ -315,32 +289,37 @@ export function NowPlayingSheet({
             p.setVolume?.(Math.round(callbacksRef.current.volume * 100));
             if (callbacksRef.current.isMuted) p.mute?.();
             else p.unMute?.();
-            p.setPlaybackRate?.(callbacksRef.current.playbackRate || 1);
-            p.playVideo?.();
-            callbacksRef.current.onVideoWaiting(false);
-            callbacksRef.current.onVideoLoadedMetadata();
-            callbacksRef.current.onVideoCanPlay?.();
+            if (!callbacksRef.current.isVideoAudioOnly && !document.hidden) {
+              p.playVideo?.();
+            } else {
+              p.pauseVideo?.();
+            }
+            callbacksRef.current.onEmbedWaiting?.(false);
+            callbacksRef.current.onEmbedLoaded?.();
           },
           onStateChange: (e) => {
-            // YT.PlayerState: 0=ENDED, 1=PLAYING, 2=PAUSED, 3=BUFFERING
             if (e.data === 1) {
-              callbacksRef.current.onVideoWaiting(false);
-              callbacksRef.current.onVideoPlayState(true);
+              if (callbacksRef.current.isVideoAudioOnly) {
+                e.target.pauseVideo?.();
+                return;
+              }
+              callbacksRef.current.onEmbedWaiting?.(false);
+              callbacksRef.current.onEmbedPlayState?.(true);
               const d = e.target.getDuration?.() || 0;
               const t = e.target.getCurrentTime?.() || 0;
               if (d > 0) callbacksRef.current.onYtTimeUpdate?.(t, d);
             } else if (e.data === 2) {
-              callbacksRef.current.onVideoWaiting(false);
-              callbacksRef.current.onVideoPlayState(false);
+              callbacksRef.current.onEmbedWaiting?.(false);
+              callbacksRef.current.onEmbedPlayState?.(false);
             } else if (e.data === 3) {
-              callbacksRef.current.onVideoWaiting(true);
+              callbacksRef.current.onEmbedWaiting?.(true);
             } else if (e.data === 0) {
-              callbacksRef.current.onVideoEnded();
+              callbacksRef.current.onEmbedEnded?.();
             }
           },
           onError: () => {
-            callbacksRef.current.onVideoWaiting(false);
-            callbacksRef.current.onVideoEnded();
+            callbacksRef.current.onEmbedWaiting?.(false);
+            callbacksRef.current.onEmbedEnded?.();
           },
         },
       });
@@ -353,7 +332,6 @@ export function NowPlayingSheet({
     };
   }, [isYoutube, ytId, ytControlRef]);
 
-  // Poll YouTube player progress every 500ms
   useEffect(() => {
     if (!isYoutube || !isPlaying) return;
     const id = setInterval(() => {
@@ -366,7 +344,7 @@ export function NowPlayingSheet({
     return () => clearInterval(id);
   }, [isYoutube, isPlaying]);
 
-  // Wire Dailymotion Embed postMessage control & live progress tracking
+  // Invisible audio-only Dailymotion bridge when live AAC stream is unavailable (e.g. static deploy)
   useEffect(() => {
     if (!isDmEmbed || !dmEmbedId) {
       if (dmControlRef) dmControlRef.current = null;
@@ -383,7 +361,7 @@ export function NowPlayingSheet({
           'https://www.dailymotion.com'
         );
       } catch {
-        // ignore cross-origin postMessage timing before load
+        // ignore cross-origin timing
       }
     };
 
@@ -424,9 +402,8 @@ export function NowPlayingSheet({
       if (ev === 'apiready') {
         sendDmCommand('volume', [callbacksRef.current.volume]);
         sendDmCommand('muted', [callbacksRef.current.isMuted]);
-        callbacksRef.current.onVideoWaiting(false);
-        callbacksRef.current.onVideoLoadedMetadata();
-        callbacksRef.current.onVideoCanPlay?.();
+        callbacksRef.current.onEmbedWaiting?.(false);
+        callbacksRef.current.onEmbedLoaded?.();
       } else if (ev === 'timeupdate') {
         const cur = Number(payload.time);
         if (Number.isFinite(cur)) {
@@ -440,14 +417,14 @@ export function NowPlayingSheet({
           callbacksRef.current.onYtTimeUpdate?.(dmTimeRef.current.cur, dur);
         }
       } else if (ev === 'play' || ev === 'playing') {
-        callbacksRef.current.onVideoWaiting(false);
-        callbacksRef.current.onVideoPlayState(true);
+        callbacksRef.current.onEmbedWaiting?.(false);
+        callbacksRef.current.onEmbedPlayState?.(true);
       } else if (ev === 'pause') {
-        callbacksRef.current.onVideoPlayState(false);
+        callbacksRef.current.onEmbedPlayState?.(false);
       } else if (ev === 'waiting' || ev === 'stalled') {
-        callbacksRef.current.onVideoWaiting(true);
+        callbacksRef.current.onEmbedWaiting?.(true);
       } else if (ev === 'end' || ev === 'ended' || ev === 'video_end') {
-        callbacksRef.current.onVideoEnded();
+        callbacksRef.current.onEmbedEnded?.();
       }
     };
 
@@ -459,8 +436,6 @@ export function NowPlayingSheet({
 
   if (!track) return null;
 
-  const showVideoStage = isVideo && !audioOnlyVideo;
-  const showCinemaVisual = !isVideo && visualMode;
   const effectiveDuration = duration || track.duration || 0;
   const progressPercent =
     effectiveDuration > 0 ? Math.min(100, (currentTime / effectiveDuration) * 100) : 0;
@@ -470,27 +445,22 @@ export function NowPlayingSheet({
       ? track.releaseDate
       : track.year || 'Unknown';
 
-  const handleFullscreen = () => {
-    const el = isVideo
-      ? isYoutube
-        ? ytContainerRef.current
-        : videoRef.current
-      : cinemaStageRef.current;
-    if (!el) return;
-    if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
-    } else if (el.requestFullscreen) {
-      el.requestFullscreen().catch(() => {});
-    }
-  };
+  const isVideoTrack = track.kind === 'video';
+  const showVisualVideoStage = isVideoTrack && !isVideoAudioOnly;
+  const isNativeVideoStream =
+    showVisualVideoStage && !isYoutube && !isDmEmbed;
 
-  const handlePiP = () => {
-    const el = videoRef.current;
-    if (!el || !document.pictureInPictureEnabled) return;
-    if (document.pictureInPictureElement) {
-      document.exitPictureInPicture().catch(() => {});
-    } else {
-      el.requestPictureInPicture().catch(() => {});
+  const handlePiP = async () => {
+    const vid = videoRef?.current;
+    if (!vid || !('pictureInPictureEnabled' in document)) return;
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else {
+        await vid.requestPictureInPicture();
+      }
+    } catch {
+      // browser blocked or unsupported PiP
     }
   };
 
@@ -533,25 +503,30 @@ export function NowPlayingSheet({
         </button>
 
         <span className="text-xs font-medium text-zinc-400 tracking-wide truncate px-2">
-          {isVideo
-            ? bgVideoMode === 'off'
-              ? 'Video Theater · Background Play Off'
-              : bgAudioCapability === 'matched' ||
-                  bgAudioCapability === 'extracted' ||
-                  bgAudioCapability === 'dual' ||
-                  bgAudioSynced
-                ? bgVideoMode === 'pip'
-                  ? 'Background Video · Floating PiP & Screen-Off Ready'
-                  : 'Background Video · Screen-Off Audio Armed'
-                : 'Video Theater · Mini Window Ready'
-            : bgAudioSynced || (!isYoutube && !isDmEmbed)
-              ? showCinemaVisual
-                ? 'Cinema Visual Stage · Background Ready'
-                : 'Audio Stage · Background & Screen-Off Ready'
-              : 'Audio View · Keep Tab Open for Embeds'}
+          {isVideoTrack
+            ? isVideoAudioOnly
+              ? 'Background Audio Mode · Screen-Off Ready'
+              : 'Ad-Free Video Playlist · Auto Background Play'
+            : 'Ad-Free Music · Background & Screen-Off Ready'}
         </span>
 
         <div className="flex items-center gap-1 shrink-0">
+          {isVideoTrack && onToggleVideoAudioOnly && (
+            <button
+              type="button"
+              onClick={onToggleVideoAudioOnly}
+              className={`min-h-[44px] px-3 inline-flex items-center gap-1.5 rounded-xl text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                isVideoAudioOnly
+                  ? 'bg-emerald-500 text-zinc-950 font-semibold'
+                  : 'text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25'
+              }`}
+            >
+              {isVideoAudioOnly ? <Film size={15} /> : <Music size={15} />}
+              <span className="hidden sm:inline">
+                {isVideoAudioOnly ? 'Back to Video' : 'Audio Mode (Screen-Off)'}
+              </span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -564,10 +539,10 @@ export function NowPlayingSheet({
                 : 'text-zinc-300 hover:text-white hover:bg-white/[0.08]'
             }`}
             aria-pressed={showDesktopLyrics}
-            aria-label={showDesktopLyrics ? 'Hide lyrics panel' : 'Show lyrics panel'}
+            aria-label={showDesktopLyrics ? 'Hide side panel' : 'Show side panel'}
           >
             <FileText size={16} />
-            <span>Lyrics</span>
+            <span>{queue.length > 0 ? 'Lyrics & Playlist' : 'Lyrics'}</span>
           </button>
           <button
             type="button"
@@ -584,7 +559,7 @@ export function NowPlayingSheet({
         </div>
       </header>
 
-      {/* Main focal media */}
+      {/* Main focal media + playlist/lyrics view */}
       <div
         className={`relative z-10 flex-1 w-full mx-auto px-4 sm:px-8 pb-10 pt-2 ${
           showDesktopLyrics
@@ -593,23 +568,23 @@ export function NowPlayingSheet({
         }`}
       >
         <div className="w-full flex flex-col items-center">
-          {/* Mobile segmented switch for Media (Video/Cover) vs Synced Lyrics */}
+          {/* Mobile segmented switch for Media vs Synced Lyrics vs Playlist */}
           <div className="lg:hidden mb-4 flex items-center gap-1 p-1 rounded-xl bg-white/[0.06] border border-white/[0.08]">
             <button
               type="button"
               onClick={() => setMobileAudioView('media')}
-              className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 mobileAudioView === 'media'
                   ? 'bg-emerald-500 text-zinc-950 font-semibold'
                   : 'text-zinc-300 hover:text-white'
               }`}
             >
-              {showVideoStage ? 'Video' : showCinemaVisual ? 'Cinema View' : 'Cover'}
+              {showVisualVideoStage ? 'Video' : 'Cover'}
             </button>
             <button
               type="button"
               onClick={() => setMobileAudioView('lyrics')}
-              className={`min-h-[38px] px-4 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
                 mobileAudioView === 'lyrics'
                   ? 'bg-emerald-500 text-zinc-950 font-semibold'
                   : 'text-zinc-300 hover:text-white'
@@ -618,10 +593,24 @@ export function NowPlayingSheet({
               <FileText size={13} />
               <span>Lyrics</span>
             </button>
+            {queue.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setMobileAudioView('playlist')}
+                className={`min-h-[38px] px-3.5 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                  mobileAudioView === 'playlist'
+                    ? 'bg-emerald-500 text-zinc-950 font-semibold'
+                    : 'text-zinc-300 hover:text-white'
+                }`}
+              >
+                <ListMusic size={13} />
+                <span>Playlist ({queue.length})</span>
+              </button>
+            )}
           </div>
 
-          {isVideo && mobileAudioView === 'lyrics' && showVideoStage && (
-            <div className="w-full max-w-lg lg:hidden mb-3">
+          {mobileAudioView === 'lyrics' && (
+            <div className="w-full max-w-lg lg:hidden">
               <LyricsPanel
                 track={track}
                 currentTime={currentTime}
@@ -631,303 +620,119 @@ export function NowPlayingSheet({
             </div>
           )}
 
-          {isVideo && (
+          {mobileAudioView === 'playlist' && (
+            <div className="w-full max-w-lg lg:hidden rounded-2xl bg-[#121419]/90 border border-white/[0.08] p-4 h-[340px] overflow-y-auto space-y-2">
+              <p className="text-xs font-medium text-emerald-400 mb-2">
+                Up Next in Playlist ({queue.length})
+              </p>
+              {queue.map((qItem, qIdx) => (
+                <button
+                  key={`${qItem.id}-${qIdx}`}
+                  type="button"
+                  onClick={() => onPlayQueueItem?.(qItem, qIdx)}
+                  className="w-full flex items-center gap-3 p-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-left transition-colors"
+                >
+                  <ArtworkImage
+                    src={qItem.artwork.small || qItem.artwork.medium}
+                    alt={qItem.title}
+                    className="w-11 h-11 rounded-lg shrink-0"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-medium text-zinc-100 truncate">{qItem.title}</p>
+                    <p className="text-[11px] text-zinc-400 truncate">{qItem.artist}</p>
+                  </div>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Persistent Media Stage + Seamless Audio-Only Bridges (never display:none so mobile OS preserves playback) */}
+          <div
+            className={
+              mobileAudioView !== 'media'
+                ? 'fixed bottom-0 right-0 w-2.5 h-2.5 opacity-[0.001] pointer-events-none overflow-hidden -z-10 lg:static lg:w-full lg:h-auto lg:opacity-100 lg:pointer-events-auto lg:z-auto'
+                : 'w-full'
+            }
+          >
+            {/* 16:9 Stage when showing Visual Video */}
             <div
               className={
-                audioOnlyVideo
-                  ? 'fixed bottom-0 right-0 w-16 h-9 opacity-[0.01] pointer-events-none overflow-hidden -z-10'
-                  : mobileAudioView === 'lyrics'
-                    ? 'hidden lg:block w-full aspect-video rounded-2xl overflow-hidden bg-black border border-white/[0.1] shadow-2xl relative'
-                    : 'w-full aspect-video rounded-2xl overflow-hidden bg-black border border-white/[0.1] shadow-2xl relative'
+                showVisualVideoStage
+                  ? 'relative w-full max-w-2xl mx-auto aspect-video rounded-2xl overflow-hidden bg-black shadow-2xl border border-white/[0.1]'
+                  : 'fixed bottom-0 right-0 w-2.5 h-2.5 opacity-[0.001] pointer-events-none overflow-hidden -z-10'
               }
             >
-              {isYoutube ? (
-                <div ref={ytContainerRef} className="w-full h-full bg-black" />
-              ) : isDmEmbed ? (
+              <video
+                ref={videoRef}
+                playsInline
+                className={
+                  isNativeVideoStream
+                    ? 'w-full h-full object-contain'
+                    : 'w-px h-px opacity-0 pointer-events-none absolute'
+                }
+              />
+              {isNativeVideoStream && (
+                <button
+                  type="button"
+                  onClick={handlePiP}
+                  className="absolute top-3 right-3 h-9 px-2.5 rounded-lg bg-black/70 hover:bg-black/90 text-white text-xs inline-flex items-center gap-1.5 border border-white/15 backdrop-blur-sm"
+                  title="Picture in Picture"
+                >
+                  <PictureInPicture2 size={14} />
+                  <span>PiP</span>
+                </button>
+              )}
+            </div>
+
+            {/* Single persistent YouTube container that toggles cleanly between 16:9 stage and 10px hidden background bridge */}
+            {isYoutube && (
+              <div
+                className={
+                  showVisualVideoStage
+                    ? 'relative w-full max-w-2xl mx-auto aspect-video rounded-2xl overflow-hidden bg-black shadow-2xl border border-white/[0.1]'
+                    : 'fixed bottom-0 right-0 w-2.5 h-2.5 opacity-[0.001] pointer-events-none overflow-hidden -z-10'
+                }
+              >
+                <div ref={ytContainerRef} className="w-full h-full" />
+              </div>
+            )}
+
+            {/* Single persistent Dailymotion container for DM embed playback */}
+            {isDmEmbed && (
+              <div
+                className={
+                  showVisualVideoStage
+                    ? 'relative w-full max-w-2xl mx-auto aspect-video rounded-2xl overflow-hidden bg-black shadow-2xl border border-white/[0.1]'
+                    : 'fixed bottom-0 right-0 w-2.5 h-2.5 opacity-[0.001] pointer-events-none overflow-hidden -z-10'
+                }
+              >
                 <iframe
                   ref={dmIframeRef}
                   key={dmEmbedId}
                   src={`https://www.dailymotion.com/embed/video/${encodeURIComponent(
                     dmEmbedId
-                  )}?autoplay=1&queue-enable=false&api=postMessage`}
+                  )}?autoplay=${isVideoAudioOnly ? 0 : 1}&queue-enable=false&api=postMessage`}
                   title={track.title}
                   allow="autoplay; fullscreen; picture-in-picture"
-                  allowFullScreen
-                  className="w-full h-full border-0 bg-black"
+                  className="w-full h-full border-0"
                 />
-              ) : (
-                <>
-                  <video
-                    ref={videoRef}
-                    poster={track.artwork.large || track.artwork.medium || undefined}
-                    muted={videoMuted}
-                    playsInline
-                    preload="auto"
-                    onClick={onTogglePlay}
-                    onTimeUpdate={onVideoTimeUpdate}
-                    onLoadedMetadata={onVideoLoadedMetadata}
-                    onCanPlay={onVideoCanPlay}
-                    onEnded={onVideoEnded}
-                    onPlay={() => onVideoPlayState(true)}
-                    onPause={() => onVideoPlayState(false)}
-                    onWaiting={() => onVideoWaiting(true)}
-                    className="w-full h-full object-contain bg-black cursor-pointer"
-                  />
-                  <div className="absolute top-3 right-3 flex items-center gap-1.5">
-                    {typeof document !== 'undefined' &&
-                      document.pictureInPictureEnabled && (
-                        <button
-                          type="button"
-                          onClick={handlePiP}
-                          className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-black/65 text-zinc-200 hover:text-white hover:bg-black/80 transition-colors"
-                          aria-label="Picture in Picture"
-                          title="Picture in Picture"
-                        >
-                          <PictureInPicture2 size={16} />
-                        </button>
-                      )}
-                    <button
-                      type="button"
-                      onClick={handleFullscreen}
-                      className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-black/65 text-zinc-200 hover:text-white hover:bg-black/80 transition-colors"
-                      aria-label="Fullscreen video"
-                      title="Fullscreen"
-                    >
-                      <Maximize2 size={16} />
-                    </button>
-                  </div>
-                </>
-              )}
-            </div>
-          )}
-
-          {(!isVideo || audioOnlyVideo) && (
-            <>
-              {mobileAudioView === 'lyrics' && (
-                <div className="w-full max-w-lg lg:hidden">
-                  <LyricsPanel
-                    track={track}
-                    currentTime={currentTime}
-                    onSeek={onSeek}
-                    className="h-[340px]"
-                  />
-                </div>
-              )}
-              <div className={mobileAudioView === 'lyrics' ? 'hidden lg:block w-full' : 'w-full'}>
-                {showCinemaVisual ? (
-                  <div className="w-full">
-                    <div
-                      ref={cinemaStageRef}
-                      onClick={onTogglePlay}
-                      className="w-full aspect-video rounded-2xl overflow-hidden bg-[#07080A] border border-white/[0.1] shadow-2xl relative cursor-pointer select-none"
-                    >
-                      {track.artwork.large && (
-                        <img
-                          src={track.artwork.large}
-                          alt=""
-                          referrerPolicy="no-referrer"
-                          className={`absolute inset-0 w-full h-full object-cover transition-transform duration-700 ${
-                            isPlaying ? 'scale-110 opacity-40' : 'scale-105 opacity-25'
-                          } blur-2xl`}
-                        />
-                      )}
-                      <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/45 to-black/60" />
-
-                      <div className="relative z-10 h-full flex flex-col items-center justify-center p-5 text-center">
-                        <div
-                          className={`w-28 h-28 sm:w-36 sm:h-36 rounded-2xl overflow-hidden shadow-2xl border border-white/[0.14] transition-transform duration-500 ${
-                            isPlaying ? 'scale-100' : 'scale-95 opacity-90'
-                          }`}
-                        >
-                          <ArtworkImage
-                            src={track.artwork.large || track.artwork.medium}
-                            alt={track.title}
-                            className="w-full h-full"
-                            iconSize={36}
-                          />
-                        </div>
-
-                        {/* Equalizer bars synced to playback */}
-                        <div
-                          className="mt-4 flex items-end justify-center gap-1.5 h-8"
-                          aria-hidden="true"
-                        >
-                          {[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((bar) => (
-                            <span
-                              key={bar}
-                              className={`w-1.5 rounded-full bg-emerald-400/90 ${
-                                isPlaying ? 'swara-eq-bar h-full' : 'h-2 opacity-40'
-                              }`}
-                              style={
-                                isPlaying
-                                  ? {
-                                      animationDelay: `${(bar % 5) * 0.14}s`,
-                                      animationDuration: `${0.75 + (bar % 4) * 0.18}s`,
-                                    }
-                                  : undefined
-                              }
-                            />
-                          ))}
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleFullscreen();
-                        }}
-                        className="absolute top-3 right-3 z-20 min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg bg-black/65 text-zinc-200 hover:text-white hover:bg-black/80 transition-colors"
-                        aria-label="Fullscreen cinema stage"
-                        title="Fullscreen"
-                      >
-                        <Maximize2 size={16} />
-                      </button>
-                    </div>
-                    <p className="text-center text-xs text-zinc-400 mt-2.5">
-                      Official music video is not in catalog · Playing synced Cinema Visual for your exact song
-                    </p>
-                  </div>
-                ) : (
-                  <div>
-                    <div className="w-full max-w-[330px] mx-auto aspect-square rounded-2xl overflow-hidden shadow-2xl border border-white/[0.08]">
-                      <ArtworkImage
-                        src={track.artwork.large || track.artwork.medium}
-                        alt={`${track.title} album artwork`}
-                        className="w-full h-full"
-                        iconSize={48}
-                      />
-                    </div>
-                    {audioOnlyVideo && (isYoutube || isDmEmbed) && !bgAudioSynced && (
-                      <p className="text-center text-[11px] text-zinc-400 mt-2.5 max-w-[330px] mx-auto">
-                        Exact stream is from an embedded video (browsers pause embeds on screen lock). Songs & matched tracks support screen-off playback.
-                      </p>
-                    )}
-                  </div>
-                )}
               </div>
-            </>
-          )}
+            )}
 
-          {/* YouTube Premium–Style Background Video Play System */}
-          {isVideo && (
-            <div className="w-full mt-4 rounded-xl bg-[#12151C]/90 border border-white/[0.08] p-3.5 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span
-                    className={`w-2 h-2 rounded-full shrink-0 ${
-                      bgVideoMode === 'off'
-                        ? 'bg-zinc-500'
-                        : bgAudioCapability === 'matched' ||
-                            bgAudioCapability === 'extracted' ||
-                            bgAudioCapability === 'dual' ||
-                            bgAudioSynced
-                          ? 'bg-emerald-400'
-                          : 'bg-amber-400'
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span className="text-xs font-semibold text-white">
-                    Background Play
-                  </span>
-                  <span className="text-[11px] text-zinc-400 truncate">
-                    {bgVideoMode === 'off'
-                      ? 'Paused on lock / minimize'
-                      : bgAudioCapability === 'matched'
-                        ? 'Hi-Fi Audio Handoff Armed'
-                        : bgAudioCapability === 'extracted'
-                          ? 'Live Audio Extractor Armed'
-                          : bgAudioCapability === 'dual'
-                            ? 'Native Background Stream Armed'
-                            : 'Browser Embed / PiP Active'}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  {typeof document !== 'undefined' &&
-                    document.pictureInPictureEnabled &&
-                    !isYoutube &&
-                    !isDmEmbed &&
-                    !audioOnlyVideo && (
-                      <button
-                        type="button"
-                        onClick={handlePiP}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-zinc-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.12] border border-white/[0.08] transition-colors whitespace-nowrap shrink-0"
-                        title="Open Floating Mini Window (PiP)"
-                      >
-                        <PictureInPicture2 size={13} />
-                        <span>Mini Window</span>
-                      </button>
-                    )}
-
-                  {onToggleVideoAudioOnly && (
-                    <button
-                      type="button"
-                      onClick={onToggleVideoAudioOnly}
-                      className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors whitespace-nowrap shrink-0 ${
-                        audioOnlyVideo
-                          ? 'bg-emerald-500 text-zinc-950 border-emerald-400 font-semibold'
-                          : 'bg-emerald-500/12 hover:bg-emerald-500/20 text-emerald-300 border-emerald-500/25'
-                      }`}
-                    >
-                      {audioOnlyVideo ? <Video size={13} /> : <Headphones size={13} />}
-                      <span>
-                        {audioOnlyVideo ? 'Back to Video' : 'Audio Mode (Screen-Off)'}
-                      </span>
-                    </button>
-                  )}
-                </div>
+            {/* Album Cover when in Audio Mode or Audio Track */}
+            {!showVisualVideoStage && (
+              <div className="w-full max-w-[330px] mx-auto aspect-square rounded-2xl overflow-hidden shadow-2xl border border-white/[0.08]">
+                <ArtworkImage
+                  src={track.artwork.large || track.artwork.medium}
+                  alt={`${track.title} album artwork`}
+                  className="w-full h-full"
+                  iconSize={48}
+                />
               </div>
+            )}
+          </div>
 
-              {onChangeBgVideoMode && (
-                <div className="grid grid-cols-3 gap-1.5 p-1 rounded-lg bg-black/35 border border-white/[0.05]">
-                  {(
-                    [
-                      {
-                        id: 'always',
-                        label: 'Always On',
-                        hint: 'Lock screen',
-                        icon: Smartphone,
-                      },
-                      {
-                        id: 'pip',
-                        label: 'Floating PiP',
-                        hint: 'Mini window',
-                        icon: PictureInPicture2,
-                      },
-                      {
-                        id: 'off',
-                        label: 'Off',
-                        hint: 'Pause on hide',
-                        icon: Power,
-                      },
-                    ] as const
-                  ).map((opt) => {
-                    const Icon = opt.icon;
-                    const active = bgVideoMode === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        onClick={() => onChangeBgVideoMode(opt.id)}
-                        className={`min-h-[38px] px-2.5 py-1.5 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
-                          active
-                            ? 'bg-emerald-500 text-zinc-950 font-semibold shadow-sm'
-                            : 'text-zinc-300 hover:text-white hover:bg-white/[0.05]'
-                        }`}
-                        title={opt.hint}
-                      >
-                        <Icon size={13} />
-                        <span>{opt.label}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-
-          <div className={`w-full mt-5 ${isVideo ? 'text-left' : 'max-w-lg text-center'}`}>
+          <div className="w-full mt-5 max-w-lg text-center">
             <h2 className="text-xl sm:text-2xl font-display font-semibold text-white tracking-tight text-balance">
               {track.title}
             </h2>
@@ -947,56 +752,9 @@ export function NowPlayingSheet({
                 </>
               )}
             </p>
-            <div
-              className={`mt-3.5 flex flex-wrap items-center gap-2 ${
-                isVideo ? 'justify-start' : 'justify-center'
-              }`}
-            >
-              {onWatchVideo && track.kind === 'audio' && !showCinemaVisual && (
-                <button
-                  type="button"
-                  onClick={() => onWatchVideo(track)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-emerald-400 hover:text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-500/20 transition-colors"
-                >
-                  <Video size={13} />
-                  <span>Switch to Video</span>
-                </button>
-              )}
 
-              {showCinemaVisual && onExitVisualMode && (
-                <button
-                  type="button"
-                  onClick={onExitVisualMode}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-emerald-400 hover:text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-500/20 transition-colors"
-                >
-                  <Music size={13} />
-                  <span>Switch to Cover View</span>
-                </button>
-              )}
-
-              {onSwitchToAudio && track.kind === 'video' && !audioOnlyVideo && (
-                <button
-                  type="button"
-                  onClick={() => onSwitchToAudio(track)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-200 hover:text-white bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] transition-colors"
-                >
-                  <Music size={13} />
-                  <span>Switch to Official Audio Track</span>
-                </button>
-              )}
-
-              {audioOnlyVideo && onShowVideoStage && (
-                <button
-                  type="button"
-                  onClick={onShowVideoStage}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-emerald-400 hover:text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-500/20 transition-colors"
-                >
-                  <Video size={13} />
-                  <span>Back to Video</span>
-                </button>
-              )}
-
-              {onOpenArtist && track.kind === 'audio' && (
+            {onOpenArtist && (
+              <div className="mt-3.5 flex flex-wrap items-center justify-center gap-2">
                 <button
                   type="button"
                   onClick={() => {
@@ -1011,12 +769,12 @@ export function NowPlayingSheet({
                   <Mic2 size={13} />
                   <span>More songs by this artist</span>
                 </button>
-              )}
-            </div>
+              </div>
+            )}
           </div>
 
           {/* Scrubber */}
-          <div className={`w-full mt-5 ${isVideo ? '' : 'max-w-lg'}`}>
+          <div className="w-full mt-5 max-w-lg">
             <input
               type="range"
               min={0}
@@ -1040,11 +798,7 @@ export function NowPlayingSheet({
           </div>
 
           {/* Transport buttons */}
-          <div
-            className={`w-full flex items-center justify-between mt-4 px-2 ${
-              isVideo ? '' : 'max-w-lg'
-            }`}
-          >
+          <div className="w-full flex items-center justify-between mt-4 px-2 max-w-lg">
             <button
               type="button"
               onClick={onToggleShuffle}
@@ -1105,53 +859,23 @@ export function NowPlayingSheet({
           </div>
 
           {/* Quality & Volume row */}
-          <div
-            className={`w-full mt-6 pt-5 border-t border-white/[0.08] flex flex-wrap items-center justify-between gap-4 ${
-              isVideo ? '' : 'max-w-lg'
-            }`}
-          >
-            {!isVideo ? (
-              <div className="flex items-center gap-1 p-1 rounded-lg bg-white/[0.05]">
-                {QUALITIES.map((q) => (
-                  <button
-                    key={q}
-                    type="button"
-                    onClick={() => onSelectQuality(q)}
-                    className={`px-2.5 py-1.5 text-xs font-mono tabular-nums rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                      quality === q
-                        ? 'bg-emerald-500 text-zinc-950 font-medium'
-                        : 'text-zinc-400 hover:text-zinc-200'
-                    }`}
-                  >
-                    {q.replace('kbps', 'k')}
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <div className="flex items-center gap-1 p-1 rounded-lg bg-white/[0.05]">
-                {[0.75, 1, 1.25, 1.5, 2].map((rate) => (
-                  <button
-                    key={rate}
-                    type="button"
-                    onClick={() => {
-                      if (onPlaybackRateChange) {
-                        onPlaybackRateChange(rate);
-                      } else if (videoRef.current) {
-                        videoRef.current.playbackRate = rate;
-                      }
-                    }}
-                    className={`px-2 py-1 text-xs font-mono tabular-nums rounded-md transition-colors ${
-                      playbackRate === rate
-                        ? 'bg-emerald-500 text-zinc-950 font-medium'
-                        : 'text-zinc-400 hover:text-zinc-200'
-                    }`}
-                    title={`Playback speed ${rate}x`}
-                  >
-                    {rate}x
-                  </button>
-                ))}
-              </div>
-            )}
+          <div className="w-full mt-6 pt-5 border-t border-white/[0.08] flex flex-wrap items-center justify-between gap-4 max-w-lg">
+            <div className="flex items-center gap-1 p-1 rounded-lg bg-white/[0.05]">
+              {QUALITIES.map((q) => (
+                <button
+                  key={q}
+                  type="button"
+                  onClick={() => onSelectQuality(q)}
+                  className={`px-2.5 py-1.5 text-xs font-mono tabular-nums rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    quality === q
+                      ? 'bg-emerald-500 text-zinc-950 font-medium'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {q.replace('kbps', 'k')}
+                </button>
+              ))}
+            </div>
 
             <div className="flex items-center gap-2">
               <button
@@ -1182,15 +906,74 @@ export function NowPlayingSheet({
           </div>
         </div>
 
-        {/* Right Side (Desktop): Real-Time Synced Lyrics Panel (No Video Playlist) */}
+        {/* Right Side (Desktop): Real-Time Synced Lyrics & Video Playlist Up Next */}
         {showDesktopLyrics && (
-          <div className="hidden lg:block w-full">
-            <LyricsPanel
-              track={track}
-              currentTime={currentTime}
-              onSeek={onSeek}
-              className="h-[580px]"
-            />
+          <div className="hidden lg:flex flex-col w-full gap-3">
+            {queue.length > 0 && (
+              <div className="flex items-center gap-1 p-1 rounded-xl bg-white/[0.05] border border-white/[0.08] self-start">
+                <button
+                  type="button"
+                  onClick={() => setDesktopSideTab('lyrics')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+                    desktopSideTab === 'lyrics'
+                      ? 'bg-emerald-500 text-zinc-950 font-semibold'
+                      : 'text-zinc-300 hover:text-white'
+                  }`}
+                >
+                  <FileText size={13} />
+                  <span>Lyrics</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDesktopSideTab('playlist')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors ${
+                    desktopSideTab === 'playlist'
+                      ? 'bg-emerald-500 text-zinc-950 font-semibold'
+                      : 'text-zinc-300 hover:text-white'
+                  }`}
+                >
+                  <ListMusic size={13} />
+                  <span>Playlist ({queue.length})</span>
+                </button>
+              </div>
+            )}
+
+            {desktopSideTab === 'playlist' && queue.length > 0 ? (
+              <div className="rounded-2xl bg-[#121419]/90 border border-white/[0.08] p-4 h-[540px] overflow-y-auto space-y-2">
+                <p className="text-xs font-medium text-emerald-400 mb-2">
+                  Up Next ({queue.length})
+                </p>
+                {queue.map((qItem, qIdx) => (
+                  <button
+                    key={`dt-${qItem.id}-${qIdx}`}
+                    type="button"
+                    onClick={() => onPlayQueueItem?.(qItem, qIdx)}
+                    className="w-full flex items-center gap-3 p-2.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.09] text-left transition-colors"
+                  >
+                    <ArtworkImage
+                      src={qItem.artwork.small || qItem.artwork.medium}
+                      alt={qItem.title}
+                      className="w-12 h-12 rounded-lg shrink-0"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-medium text-zinc-100 truncate">
+                        {qItem.title}
+                      </p>
+                      <p className="text-[11px] text-zinc-400 truncate mt-0.5">
+                        {qItem.artist}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <LyricsPanel
+                track={track}
+                currentTime={currentTime}
+                onSeek={onSeek}
+                className={queue.length > 0 ? 'h-[540px]' : 'h-[580px]'}
+              />
+            )}
           </div>
         )}
       </div>

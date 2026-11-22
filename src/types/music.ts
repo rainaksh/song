@@ -5,7 +5,6 @@ export type RepeatMode = 'off' | 'all' | 'one';
 export type AppView =
   | 'discover'
   | 'search'
-  | 'videos'
   | 'favorites'
   | 'queue'
   | 'detail';
@@ -140,4 +139,11 @@ export interface LyricsResponse {
   lines: LyricLine[];
   source?: string;
   instrumental?: boolean;
+}
+
+export interface ResolvedLinkResponse {
+  kind: 'single' | 'collection';
+  title: string;
+  subtitle: string;
+  items: Track[];
 }

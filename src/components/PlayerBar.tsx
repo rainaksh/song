@@ -1,5 +1,6 @@
 import {
   ChevronUp,
+  Film,
   Heart,
   ListMusic,
   Loader2,
@@ -11,7 +12,6 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
-  Video,
   Volume2,
   VolumeX,
 } from 'lucide-react';
@@ -32,6 +32,7 @@ interface PlayerBarProps {
   quality: AudioQuality;
   isFavorite: boolean;
   queueCount: number;
+  isVideoAudioOnly?: boolean;
   onTogglePlay: () => void;
   onPrev: () => void;
   onNext: () => void;
@@ -60,6 +61,7 @@ export function PlayerBar({
   quality,
   isFavorite,
   queueCount,
+  isVideoAudioOnly = false,
   onTogglePlay,
   onPrev,
   onNext,
@@ -288,23 +290,19 @@ export function PlayerBar({
           </div>
         </div>
 
-        {/* Zone 3: Switch Mode, Quality, Queue, Volume */}
+        {/* Zone 3: Quality, Queue, Volume */}
         <div className="flex items-center justify-end gap-1.5">
-          {onSwitchMedia && (
+          {currentTrack.kind === 'video' && onSwitchMedia ? (
             <button
               type="button"
               onClick={onSwitchMedia}
-              className="px-2.5 h-8 inline-flex items-center gap-1.5 rounded-lg text-xs font-medium text-emerald-400 hover:text-emerald-300 bg-emerald-500/10 hover:bg-emerald-500/15 border border-emerald-500/20 transition-colors whitespace-nowrap shrink-0"
-              title={currentTrack.kind === 'audio' ? 'Switch to Video' : 'Switch to Audio'}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium text-emerald-300 hover:text-emerald-200 bg-emerald-500/15 hover:bg-emerald-500/20 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              title={isVideoAudioOnly ? 'Return to Video Player' : 'Switch to Screen-Off Background Audio'}
             >
-              {currentTrack.kind === 'audio' ? <Video size={14} /> : <Music size={14} />}
-              <span className="hidden xl:inline">
-                {currentTrack.kind === 'audio' ? 'Switch to Video' : 'Switch to Audio'}
-              </span>
+              {isVideoAudioOnly ? <Film size={13} /> : <Music size={13} />}
+              <span>{isVideoAudioOnly ? 'Video' : 'Bg Audio'}</span>
             </button>
-          )}
-
-          {currentTrack.kind === 'audio' && (
+          ) : (
             <button
               type="button"
               onClick={onCycleQuality}
