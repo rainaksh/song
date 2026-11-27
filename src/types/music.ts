@@ -2,9 +2,12 @@ export type AudioQuality = '320kbps' | '160kbps' | '96kbps';
 
 export type RepeatMode = 'off' | 'all' | 'one';
 
+export type CrossfadeDuration = 0 | 3 | 5 | 8;
+
 export type AppView =
   | 'discover'
   | 'search'
+  | 'youtube'
   | 'favorites'
   | 'queue'
   | 'detail';
@@ -147,3 +150,22 @@ export interface ResolvedLinkResponse {
   subtitle: string;
   items: Track[];
 }
+
+export type EqualizerPresetId =
+  | 'flat'
+  | 'bass-boost'
+  | 'vocal'
+  | 'treble'
+  | 'club'
+  | 'classical'
+  | 'late-night'
+  | 'custom';
+
+export interface EqualizerPreset {
+  id: Exclude<EqualizerPresetId, 'custom'>;
+  label: string;
+  description: string;
+  gains: [number, number, number, number, number, number, number, number, number, number];
+  preamp: number;
+}
+

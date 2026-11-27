@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState, type MutableRefObject, type RefObject } from 'react';
 import {
+  ArrowLeftRight,
   ChevronDown,
   FileText,
   Film,
   Heart,
   ListMusic,
   Loader2,
+  Lock,
   Mic2,
   Music,
   Pause,
@@ -16,10 +18,11 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { AudioQuality, RepeatMode, Track } from '../types/music';
+import type { AudioQuality, CrossfadeDuration, RepeatMode, Track } from '../types/music';
 import { formatDuration } from '../utils/format';
 import { ArtworkImage } from './ArtworkImage';
 import { LyricsPanel } from './LyricsPanel';
@@ -71,7 +74,7 @@ declare global {
 }
 
 let ytApiLoadPromise: Promise<void> | null = null;
-function ensureYouTubeIframeApi(): Promise<void> {
+export function ensureYouTubeIframeApi(): Promise<void> {
   if (typeof window === 'undefined') return Promise.resolve();
   if (window.YT?.Player) return Promise.resolve();
   if (ytApiLoadPromise) return ytApiLoadPromise;
@@ -104,6 +107,8 @@ interface NowPlayingSheetProps {
   shuffle: boolean;
   repeat: RepeatMode;
   quality: AudioQuality;
+  crossfadeSec?: CrossfadeDuration;
+  isCrossfading?: boolean;
   volume: number;
   isMuted: boolean;
   isFavorite: boolean;
@@ -120,6 +125,12 @@ interface NowPlayingSheetProps {
   onToggleShuffle: () => void;
   onCycleRepeat: () => void;
   onSelectQuality: (q: AudioQuality) => void;
+  onCycleCrossfade?: () => void;
+  eqActive?: boolean;
+  eqPresetLabel?: string;
+  onOpenEqualizer?: () => void;
+  onOpenLyricsOverlay?: () => void;
+  onLockScreen?: () => void;
   onVolumeChange: (v: number) => void;
   onToggleMute: () => void;
   onToggleFavorite: () => void;
@@ -129,6 +140,7 @@ interface NowPlayingSheetProps {
   onYtTimeUpdate?: (current: number, dur: number) => void;
   onEmbedLoaded?: () => void;
   onEmbedEnded?: () => void;
+  onEmbedFallback?: (track: Track) => void;
   onEmbedPlayState?: (playing: boolean) => void;
   onEmbedWaiting?: (waiting: boolean) => void;
 }
@@ -146,6 +158,8 @@ export function NowPlayingSheet({
   shuffle,
   repeat,
   quality,
+  crossfadeSec = 5,
+  isCrossfading = false,
   volume,
   isMuted,
   isFavorite,
@@ -162,6 +176,12 @@ export function NowPlayingSheet({
   onToggleShuffle,
   onCycleRepeat,
   onSelectQuality,
+  onCycleCrossfade,
+  eqActive = false,
+  eqPresetLabel,
+  onOpenEqualizer,
+  onOpenLyricsOverlay,
+  onLockScreen,
   onVolumeChange,
   onToggleMute,
   onToggleFavorite,
@@ -171,6 +191,7 @@ export function NowPlayingSheet({
   onYtTimeUpdate,
   onEmbedLoaded,
   onEmbedEnded,
+  onEmbedFallback,
   onEmbedPlayState,
   onEmbedWaiting,
 }: NowPlayingSheetProps) {
@@ -185,20 +206,24 @@ export function NowPlayingSheet({
 
   const callbacksRef = useRef({
     onEmbedEnded,
+    onEmbedFallback,
     onEmbedPlayState,
     onEmbedWaiting,
     onEmbedLoaded,
     onYtTimeUpdate,
+    track,
     volume,
     isMuted,
     isVideoAudioOnly,
   });
   callbacksRef.current = {
     onEmbedEnded,
+    onEmbedFallback,
     onEmbedPlayState,
     onEmbedWaiting,
     onEmbedLoaded,
     onYtTimeUpdate,
+    track,
     volume,
     isMuted,
     isVideoAudioOnly,
@@ -216,23 +241,31 @@ export function NowPlayingSheet({
     }
   }, [videoRef, streamUrl]);
 
-  // Invisible audio-only YouTube bridge when a pasted YouTube link has no direct MP3/AAC source
   useEffect(() => {
-    if (!isYoutube || !ytId) {
-      if (ytPlayerRef.current) {
-        try {
-          ytPlayerRef.current.destroy?.();
-        } catch {
-          // ignore
-        }
-        ytPlayerRef.current = null;
-        loadedYtIdRef.current = '';
+    if (track?.kind === 'video' && queue.length > 0) {
+      setDesktopSideTab('playlist');
+    }
+  }, [track?.id, track?.kind, queue.length]);
+
+  // Ad-free YouTube Theater & Audio bridge: cleanly instantiate per ytId so switching searched videos never stalls on the prior song
+  useEffect(() => {
+    if (ytPlayerRef.current) {
+      try {
+        ytPlayerRef.current.destroy?.();
+      } catch {
+        // ignore
       }
+      ytPlayerRef.current = null;
+    }
+
+    if (!isYoutube || !ytId) {
+      loadedYtIdRef.current = '';
       if (ytControlRef) ytControlRef.current = null;
       return;
     }
 
     let cancelled = false;
+    loadedYtIdRef.current = ytId;
 
     const bindControls = (player: YTPlayerInstance) => {
       if (!ytControlRef) return;
@@ -246,29 +279,16 @@ export function NowPlayingSheet({
       };
     };
 
-    if (ytPlayerRef.current && loadedYtIdRef.current !== ytId) {
-      loadedYtIdRef.current = ytId;
-      ytPlayerRef.current.loadVideoById?.(ytId);
-      if (callbacksRef.current.isVideoAudioOnly || document.hidden) {
-        ytPlayerRef.current.pauseVideo?.();
-      }
-      bindControls(ytPlayerRef.current);
-      return;
-    }
-
-    if (ytPlayerRef.current && loadedYtIdRef.current === ytId) {
-      return;
-    }
-
     ensureYouTubeIframeApi().then(() => {
-      if (cancelled || !ytContainerRef.current || !window.YT?.Player) return;
+      if (cancelled || loadedYtIdRef.current !== ytId || !ytContainerRef.current || !window.YT?.Player) {
+        return;
+      }
       ytContainerRef.current.innerHTML = '';
       const targetDiv = document.createElement('div');
       targetDiv.style.width = '100%';
       targetDiv.style.height = '100%';
       ytContainerRef.current.appendChild(targetDiv);
 
-      loadedYtIdRef.current = ytId;
       const player = new window.YT.Player(targetDiv, {
         host: 'https://www.youtube-nocookie.com',
         videoId: ytId,
@@ -277,14 +297,19 @@ export function NowPlayingSheet({
         playerVars: {
           autoplay: callbacksRef.current.isVideoAudioOnly || document.hidden ? 0 : 1,
           controls: 0,
+          disablekb: 1,
+          fs: 0,
           rel: 0,
           modestbranding: 1,
           playsinline: 1,
           iv_load_policy: 3,
-          origin: window.location.origin,
+          ...(window.location.protocol.startsWith('http')
+            ? { origin: window.location.origin }
+            : {}),
         },
         events: {
           onReady: (e) => {
+            if (cancelled || loadedYtIdRef.current !== ytId) return;
             const p = e.target;
             p.setVolume?.(Math.round(callbacksRef.current.volume * 100));
             if (callbacksRef.current.isMuted) p.mute?.();
@@ -298,6 +323,7 @@ export function NowPlayingSheet({
             callbacksRef.current.onEmbedLoaded?.();
           },
           onStateChange: (e) => {
+            if (cancelled || loadedYtIdRef.current !== ytId) return;
             if (e.data === 1) {
               if (callbacksRef.current.isVideoAudioOnly) {
                 e.target.pauseVideo?.();
@@ -318,8 +344,13 @@ export function NowPlayingSheet({
             }
           },
           onError: () => {
+            if (cancelled || loadedYtIdRef.current !== ytId) return;
             callbacksRef.current.onEmbedWaiting?.(false);
-            callbacksRef.current.onEmbedEnded?.();
+            if (callbacksRef.current.onEmbedFallback && callbacksRef.current.track) {
+              callbacksRef.current.onEmbedFallback(callbacksRef.current.track);
+            } else {
+              callbacksRef.current.onEmbedEnded?.();
+            }
           },
         },
       });
@@ -510,12 +541,34 @@ export function NowPlayingSheet({
             : 'Ad-Free Music · Background & Screen-Off Ready'}
         </span>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
+          {onLockScreen && (
+            <button
+              type="button"
+              onClick={onLockScreen}
+              className="min-h-[42px] px-3 inline-flex items-center gap-1.5 rounded-xl text-xs font-semibold text-red-300 bg-red-500/15 hover:bg-red-500/25 border border-red-500/35 transition-colors whitespace-nowrap shrink-0"
+              title="Lock Screen (PIN 1234 required to unlock)"
+            >
+              <Lock size={14} />
+              <span className="hidden sm:inline">Lock Screen</span>
+            </button>
+          )}
+          {onOpenLyricsOverlay && (
+            <button
+              type="button"
+              onClick={onOpenLyricsOverlay}
+              className="min-h-[42px] px-3 inline-flex items-center gap-1.5 rounded-xl text-xs font-medium text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 transition-colors whitespace-nowrap shrink-0"
+              title="Open full-screen Karaoke Lyrics overlay"
+            >
+              <Mic2 size={14} />
+              <span className="hidden sm:inline">Karaoke</span>
+            </button>
+          )}
           {isVideoTrack && onToggleVideoAudioOnly && (
             <button
               type="button"
               onClick={onToggleVideoAudioOnly}
-              className={`min-h-[44px] px-3 inline-flex items-center gap-1.5 rounded-xl text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[42px] px-3 inline-flex items-center gap-1.5 rounded-xl text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 isVideoAudioOnly
                   ? 'bg-emerald-500 text-zinc-950 font-semibold'
                   : 'text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25'
@@ -523,7 +576,7 @@ export function NowPlayingSheet({
             >
               {isVideoAudioOnly ? <Film size={15} /> : <Music size={15} />}
               <span className="hidden sm:inline">
-                {isVideoAudioOnly ? 'Back to Video' : 'Audio Mode (Screen-Off)'}
+                {isVideoAudioOnly ? 'Back to Video' : 'Audio Mode'}
               </span>
             </button>
           )}
@@ -533,7 +586,7 @@ export function NowPlayingSheet({
               setShowDesktopLyrics((v) => !v);
               setMobileAudioView((v) => (v === 'lyrics' ? 'media' : 'lyrics'));
             }}
-            className={`hidden lg:inline-flex min-h-[44px] px-3 items-center gap-1.5 rounded-xl text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+            className={`hidden lg:inline-flex min-h-[42px] px-3 items-center gap-1.5 rounded-xl text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
               showDesktopLyrics
                 ? 'text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/20'
                 : 'text-zinc-300 hover:text-white hover:bg-white/[0.08]'
@@ -547,7 +600,7 @@ export function NowPlayingSheet({
           <button
             type="button"
             onClick={onToggleFavorite}
-            className={`min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl transition-colors ${
+            className={`min-h-[42px] min-w-[42px] flex items-center justify-center rounded-xl transition-colors ${
               isFavorite
                 ? 'text-emerald-400 hover:bg-white/[0.08]'
                 : 'text-zinc-400 hover:text-white hover:bg-white/[0.08]'
@@ -664,6 +717,7 @@ export function NowPlayingSheet({
             >
               <video
                 ref={videoRef}
+                crossOrigin="anonymous"
                 playsInline
                 className={
                   isNativeVideoStream
@@ -694,6 +748,14 @@ export function NowPlayingSheet({
                 }
               >
                 <div ref={ytContainerRef} className="w-full h-full" />
+                {showVisualVideoStage && isPlaying && (
+                  <button
+                    type="button"
+                    onClick={onTogglePlay}
+                    className="absolute inset-0 w-full h-full bg-transparent cursor-pointer"
+                    aria-label="Pause video"
+                  />
+                )}
               </div>
             )}
 
@@ -716,6 +778,52 @@ export function NowPlayingSheet({
                   allow="autoplay; fullscreen; picture-in-picture"
                   className="w-full h-full border-0"
                 />
+              </div>
+            )}
+
+            {/* Inline Ad-Free YouTube Screen Lock & Playlist Quick Bar directly inside Video Theater */}
+            {showVisualVideoStage && isVideoTrack && (
+              <div className="mt-3 max-w-2xl mx-auto flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#13161D]/90 border border-white/[0.08]">
+                <span className="text-[11px] font-medium text-zinc-400">
+                  Ad-Free Theater · {queue.length > 0 ? `${queue.length} in Playlist` : 'Auto-Next Ready'}
+                </span>
+
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {onLockScreen && (
+                    <button
+                      type="button"
+                      onClick={onLockScreen}
+                      className="h-8 px-3 rounded-lg bg-red-600 hover:bg-red-500 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <Lock size={13} />
+                      <span>Lock Screen (PIN 1234)</span>
+                    </button>
+                  )}
+                  {onToggleVideoAudioOnly && (
+                    <button
+                      type="button"
+                      onClick={onToggleVideoAudioOnly}
+                      className="h-8 px-3 rounded-lg bg-white/[0.07] hover:bg-white/[0.13] text-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <Music size={13} />
+                      <span>Bg Audio</span>
+                    </button>
+                  )}
+                  {queue.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowDesktopLyrics(true);
+                        setDesktopSideTab('playlist');
+                        setMobileAudioView('playlist');
+                      }}
+                      className="h-8 px-3 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <ListMusic size={13} />
+                      <span>Playlist ({queue.length})</span>
+                    </button>
+                  )}
+                </div>
               </div>
             )}
 
@@ -858,23 +966,59 @@ export function NowPlayingSheet({
             </button>
           </div>
 
-          {/* Quality & Volume row */}
-          <div className="w-full mt-6 pt-5 border-t border-white/[0.08] flex flex-wrap items-center justify-between gap-4 max-w-lg">
-            <div className="flex items-center gap-1 p-1 rounded-lg bg-white/[0.05]">
-              {QUALITIES.map((q) => (
+          {/* Quality, Crossfade & Volume row */}
+          <div className="w-full mt-6 pt-5 border-t border-white/[0.08] flex flex-wrap items-center justify-between gap-3 max-w-lg">
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="flex items-center gap-1 p-1 rounded-lg bg-white/[0.05]">
+                {QUALITIES.map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    onClick={() => onSelectQuality(q)}
+                    className={`px-2.5 py-1.5 text-xs font-mono tabular-nums rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                      quality === q
+                        ? 'bg-emerald-500 text-zinc-950 font-medium'
+                        : 'text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    {q.replace('kbps', 'k')}
+                  </button>
+                ))}
+              </div>
+
+              {onCycleCrossfade && (
                 <button
-                  key={q}
                   type="button"
-                  onClick={() => onSelectQuality(q)}
-                  className={`px-2.5 py-1.5 text-xs font-mono tabular-nums rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                    quality === q
-                      ? 'bg-emerald-500 text-zinc-950 font-medium'
-                      : 'text-zinc-400 hover:text-zinc-200'
+                  onClick={onCycleCrossfade}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-mono tabular-nums inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap shrink-0 ${
+                    isCrossfading
+                      ? 'bg-emerald-500 text-zinc-950 border-emerald-400 font-semibold animate-pulse'
+                      : crossfadeSec > 0
+                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/20'
+                        : 'bg-white/[0.05] text-zinc-400 border-white/[0.06] hover:text-zinc-200'
                   }`}
+                  title="Cycle playlist crossfade overlap (Off / 3s / 5s / 8s)"
                 >
-                  {q.replace('kbps', 'k')}
+                  <ArrowLeftRight size={13} />
+                  <span>Fade {crossfadeSec === 0 ? 'Off' : `${crossfadeSec}s`}</span>
                 </button>
-              ))}
+              )}
+
+              {onOpenEqualizer && (
+                <button
+                  type="button"
+                  onClick={onOpenEqualizer}
+                  className={`px-2.5 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap shrink-0 ${
+                    eqActive
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/25'
+                      : 'bg-white/[0.05] text-zinc-300 border-white/[0.06] hover:text-white hover:bg-white/[0.1]'
+                  }`}
+                  title="Open 10-band Audio Equalizer"
+                >
+                  <SlidersHorizontal size={13} />
+                  <span>{eqActive && eqPresetLabel ? `EQ · ${eqPresetLabel}` : 'Equalizer'}</span>
+                </button>
+              )}
             </div>
 
             <div className="flex items-center gap-2">

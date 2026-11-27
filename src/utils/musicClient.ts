@@ -39,6 +39,41 @@ async function fetchWithTimeout(
   }
 }
 
+interface ClientCacheEntry<T> {
+  expiresAt: number;
+  value: T;
+}
+
+function getClientCache<T>(map: Map<string, ClientCacheEntry<T>>, key: string): T | undefined {
+  const hit = map.get(key);
+  if (!hit) return undefined;
+  if (hit.expiresAt <= Date.now()) {
+    map.delete(key);
+    return undefined;
+  }
+  return hit.value;
+}
+
+function setClientCache<T>(
+  map: Map<string, ClientCacheEntry<T>>,
+  key: string,
+  value: T,
+  ttlMs: number,
+  maxEntries = 120
+) {
+  if (map.size >= maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, { expiresAt: Date.now() + ttlMs, value });
+}
+
+const discoverClientCache = new Map<string, ClientCacheEntry<DiscoverPayload>>();
+const searchClientCache = new Map<string, ClientCacheEntry<SearchResponse>>();
+const collectionClientCache = new Map<string, ClientCacheEntry<CollectionDetail>>();
+const ytFeedClientCache = new Map<string, ClientCacheEntry<Track[]>>();
+const matchAudioClientCache = new Map<string, ClientCacheEntry<Track | null>>();
+
 let backendDetected: boolean | null = isStaticHostingEnv() ? false : null;
 let backendProbePromise: Promise<boolean> | null = null;
 
@@ -52,7 +87,7 @@ export async function isBackendAvailable(): Promise<boolean> {
 
   backendProbePromise = (async () => {
     try {
-      const res = await fetchWithTimeout('/api/health', undefined, 1800);
+      const res = await fetchWithTimeout('/api/health', undefined, 1200);
       const ct = res.headers.get('content-type') || '';
       if (!res.ok || !ct.includes('application/json')) {
         backendDetected = false;
@@ -658,10 +693,19 @@ const STATIC_DISCOVER_SEEDS = [
 ];
 
 export async function fetchDiscoverData(): Promise<DiscoverPayload> {
+  const cached = getClientCache(discoverClientCache, 'discover');
+  if (cached) return cached;
+
   if (await isBackendAvailable()) {
     try {
-      const res = await fetchWithTimeout('/api/music/discover', undefined, 8000);
-      if (res.ok) return (await res.json()) as DiscoverPayload;
+      const res = await fetchWithTimeout('/api/music/discover', undefined, 6000);
+      if (res.ok) {
+        const data = (await res.json()) as DiscoverPayload;
+        if (data.shelves && data.shelves.length > 0) {
+          setClientCache(discoverClientCache, 'discover', data, 8 * 60 * 1000, 4);
+        }
+        return data;
+      }
     } catch {
       // fall through
     }
@@ -739,14 +783,22 @@ export async function fetchSearchData(
   query: string,
   limit = 24
 ): Promise<SearchResponse> {
+  const cacheKey = `${query.trim().toLowerCase()}|${limit}`;
+  const cached = getClientCache(searchClientCache, cacheKey);
+  if (cached) return cached;
+
   if (await isBackendAvailable()) {
     try {
       const res = await fetchWithTimeout(
         `/api/music/search?query=${encodeURIComponent(query)}&limit=${limit}`,
         undefined,
-        9000
+        6500
       );
-      if (res.ok) return (await res.json()) as SearchResponse;
+      if (res.ok) {
+        const data = (await res.json()) as SearchResponse;
+        setClientCache(searchClientCache, cacheKey, data, 4 * 60 * 1000);
+        return data;
+      }
     } catch {
       // fall through
     }
@@ -838,6 +890,10 @@ export async function fetchCollectionData(
   id: string,
   nameFallback = ''
 ): Promise<CollectionDetail> {
+  const cacheKey = `${type}|${id}|${nameFallback}`;
+  const cached = getClientCache(collectionClientCache, cacheKey);
+  if (cached) return cached;
+
   if (await isBackendAvailable()) {
     const url =
       type === 'album'
@@ -847,8 +903,12 @@ export async function fetchCollectionData(
           : `/api/music/artist?id=${encodeURIComponent(id)}&name=${encodeURIComponent(
               nameFallback
             )}`;
-    const res = await fetchWithTimeout(url, undefined, 7000);
-    if (res.ok) return (await res.json()) as CollectionDetail;
+    const res = await fetchWithTimeout(url, undefined, 5500);
+    if (res.ok) {
+      const detail = (await res.json()) as CollectionDetail;
+      setClientCache(collectionClientCache, cacheKey, detail, 10 * 60 * 1000);
+      return detail;
+    }
   }
 
   if (type === 'album') {
@@ -1012,6 +1072,10 @@ export async function fetchMatchAudioData(
   duration = 0,
   ytId = ''
 ): Promise<Track | null> {
+  const cacheKey = `${ytId}|${title.trim().toLowerCase()}|${artist.trim().toLowerCase()}`;
+  const cached = getClientCache(matchAudioClientCache, cacheKey);
+  if (cached !== undefined) return cached;
+
   if (await isBackendAvailable()) {
     try {
       const res = await fetchWithTimeout(
@@ -1021,11 +1085,13 @@ export async function fetchMatchAudioData(
           ytId
         )}`,
         undefined,
-        6500
+        4500
       );
       if (res.ok) {
         const data = (await res.json()) as { track?: Track | null };
-        return data.track || null;
+        const matched = data.track || null;
+        setClientCache(matchAudioClientCache, cacheKey, matched, 15 * 60 * 1000);
+        return matched;
       }
     } catch {
       // fall through
@@ -1486,4 +1552,40 @@ export async function resolveExternalLinkData(
     items: [directTrack],
   };
 }
+
+export async function fetchYouTubeFeedData(
+  query: string,
+  limit = 24
+): Promise<Track[]> {
+  const clean = query.trim() || 'trending hindi video songs 2025';
+  const cacheKey = `${clean.toLowerCase()}|${limit}`;
+  const cached = getClientCache(ytFeedClientCache, cacheKey);
+  if (cached) return cached;
+
+  if (await isBackendAvailable()) {
+    try {
+      const res = await fetchWithTimeout(
+        `/api/music/yt-search?query=${encodeURIComponent(clean)}&limit=${limit}`,
+        undefined,
+        5500
+      );
+      if (res.ok) {
+        const data = (await res.json()) as { videos?: Track[] };
+        if (Array.isArray(data.videos) && data.videos.length > 0) {
+          setClientCache(ytFeedClientCache, cacheKey, data.videos, 5 * 60 * 1000);
+          return data.videos;
+        }
+      }
+    } catch {
+      // fall through
+    }
+  }
+  const normalized = normalizePhoneticQuery(clean) || clean;
+  const fallback = await directDailymotionVideos(`${normalized} video song`, limit, 4000);
+  if (fallback.length > 0) {
+    setClientCache(ytFeedClientCache, cacheKey, fallback, 4 * 60 * 1000);
+  }
+  return fallback;
+}
+
 

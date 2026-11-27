@@ -1,9 +1,12 @@
 import {
+  ArrowLeftRight,
   ChevronUp,
   Film,
   Heart,
   ListMusic,
   Loader2,
+  Lock,
+  Mic2,
   Music,
   Pause,
   Play,
@@ -12,10 +15,11 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import type { AudioQuality, RepeatMode, Track } from '../types/music';
+import type { AudioQuality, CrossfadeDuration, RepeatMode, Track } from '../types/music';
 import { formatDuration } from '../utils/format';
 import { ArtworkImage } from './ArtworkImage';
 
@@ -30,9 +34,12 @@ interface PlayerBarProps {
   shuffle: boolean;
   repeat: RepeatMode;
   quality: AudioQuality;
+  crossfadeSec?: CrossfadeDuration;
+  isCrossfading?: boolean;
   isFavorite: boolean;
   queueCount: number;
   isVideoAudioOnly?: boolean;
+  eqActive?: boolean;
   onTogglePlay: () => void;
   onPrev: () => void;
   onNext: () => void;
@@ -43,6 +50,10 @@ interface PlayerBarProps {
   onCycleRepeat: () => void;
   onToggleFavorite: () => void;
   onCycleQuality: () => void;
+  onCycleCrossfade?: () => void;
+  onOpenEqualizer?: () => void;
+  onOpenLyrics?: () => void;
+  onLockScreen?: () => void;
   onOpenQueue: () => void;
   onOpenNowPlaying: () => void;
   onSwitchMedia?: () => void;
@@ -59,9 +70,12 @@ export function PlayerBar({
   shuffle,
   repeat,
   quality,
+  crossfadeSec = 5,
+  isCrossfading = false,
   isFavorite,
   queueCount,
   isVideoAudioOnly = false,
+  eqActive = false,
   onTogglePlay,
   onPrev,
   onNext,
@@ -72,6 +86,10 @@ export function PlayerBar({
   onCycleRepeat,
   onToggleFavorite,
   onCycleQuality,
+  onCycleCrossfade,
+  onOpenEqualizer,
+  onOpenLyrics,
+  onLockScreen,
   onOpenQueue,
   onOpenNowPlaying,
   onSwitchMedia,
@@ -113,11 +131,35 @@ export function PlayerBar({
           </div>
         </button>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-0.5 shrink-0">
+          {onOpenLyrics && (
+            <button
+              type="button"
+              onClick={onOpenLyrics}
+              className="min-h-[44px] min-w-[40px] flex items-center justify-center rounded-lg text-zinc-300 hover:text-emerald-400"
+              aria-label="Open karaoke lyrics overlay"
+              title="Karaoke Lyrics"
+            >
+              <Mic2 size={17} />
+            </button>
+          )}
+
+          {onLockScreen && (
+            <button
+              type="button"
+              onClick={onLockScreen}
+              className="min-h-[44px] min-w-[40px] flex items-center justify-center rounded-lg text-red-400 hover:text-red-300"
+              aria-label="Lock screen with PIN 1234"
+              title="Lock Screen (PIN 1234)"
+            >
+              <Lock size={16} />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onToggleFavorite}
-            className={`min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg ${
+            className={`min-h-[44px] min-w-[40px] flex items-center justify-center rounded-lg ${
               isFavorite ? 'text-emerald-400' : 'text-zinc-400'
             }`}
             aria-label="Toggle favorite"
@@ -143,7 +185,7 @@ export function PlayerBar({
           <button
             type="button"
             onClick={onNext}
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg text-zinc-300"
+            className="min-h-[44px] min-w-[40px] flex items-center justify-center rounded-lg text-zinc-300"
             aria-label="Next track"
           >
             <SkipForward size={18} />
@@ -290,8 +332,69 @@ export function PlayerBar({
           </div>
         </div>
 
-        {/* Zone 3: Quality, Queue, Volume */}
+        {/* Zone 3: Equalizer, Lyrics, Crossfade, Quality, Lock, Queue, Volume */}
         <div className="flex items-center justify-end gap-1.5">
+          {onOpenEqualizer && (
+            <button
+              type="button"
+              onClick={onOpenEqualizer}
+              className={`px-2 py-1.5 rounded-lg text-xs font-medium inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
+                eqActive
+                  ? 'text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25'
+                  : 'text-zinc-300 hover:text-white bg-white/[0.05] hover:bg-white/[0.1]'
+              }`}
+              title="Open Audio Equalizer"
+              aria-label="Open audio equalizer"
+            >
+              <SlidersHorizontal size={13} />
+              <span className="hidden xl:inline">EQ</span>
+            </button>
+          )}
+
+          {onOpenLyrics && (
+            <button
+              type="button"
+              onClick={onOpenLyrics}
+              className="px-2 py-1.5 rounded-lg text-xs font-medium text-zinc-300 hover:text-emerald-300 bg-white/[0.05] hover:bg-emerald-500/15 inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0"
+              title="Open Karaoke Synchronized Lyrics Overlay"
+              aria-label="Open karaoke lyrics"
+            >
+              <Mic2 size={13} />
+              <span className="hidden xl:inline">Lyrics</span>
+            </button>
+          )}
+
+          {onLockScreen && (
+            <button
+              type="button"
+              onClick={onLockScreen}
+              className="px-2 py-1.5 rounded-lg text-xs font-medium text-red-300 hover:text-red-200 bg-red-500/15 hover:bg-red-500/25 inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0"
+              title="Lock Screen (PIN 1234 required to unlock)"
+              aria-label="Lock screen with PIN 1234"
+            >
+              <Lock size={13} />
+            </button>
+          )}
+
+          {onCycleCrossfade && (
+            <button
+              type="button"
+              onClick={onCycleCrossfade}
+              className={`px-2 py-1.5 rounded-lg text-[11px] font-mono tabular-nums inline-flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 ${
+                isCrossfading
+                  ? 'bg-emerald-500 text-zinc-950 font-semibold animate-pulse'
+                  : crossfadeSec > 0
+                    ? 'text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/20'
+                    : 'text-zinc-400 hover:text-zinc-200 bg-white/[0.05] hover:bg-white/[0.09]'
+              }`}
+              title={`Playlist Crossfade: ${crossfadeSec === 0 ? 'Off' : `${crossfadeSec}s`} (click to change)`}
+              aria-label={`Playlist crossfade ${crossfadeSec === 0 ? 'off' : `${crossfadeSec} seconds`}`}
+            >
+              <ArrowLeftRight size={12} />
+              <span>{crossfadeSec === 0 ? 'Off' : `${crossfadeSec}s`}</span>
+            </button>
+          )}
+
           {currentTrack.kind === 'video' && onSwitchMedia ? (
             <button
               type="button"

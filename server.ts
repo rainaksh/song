@@ -129,7 +129,153 @@ interface NormalizedTrack {
   streams: Array<{ quality: string; url: string }>;
 }
 
-const SAAVN_BASES = ['https://saavn.sumit.co/api', 'https://saavn.dev/api'];
+const SAAVN_BASES = ['https://saavn.sumit.co/api'];
+let saavnProxyCooldownUntil = 0;
+
+// Bounded TTL in-memory cache helper for fast sub-millisecond repeat responses
+function getCachedEntry<T>(
+  map: Map<string, { expiresAt: number; value: T }>,
+  key: string
+): T | undefined {
+  const hit = map.get(key);
+  if (!hit) return undefined;
+  if (hit.expiresAt <= Date.now()) {
+    map.delete(key);
+    return undefined;
+  }
+  return hit.value;
+}
+
+function setCachedEntry<T>(
+  map: Map<string, { expiresAt: number; value: T }>,
+  key: string,
+  value: T,
+  ttlMs: number,
+  maxEntries = 250
+) {
+  if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, { expiresAt: Date.now() + ttlMs, value });
+}
+
+const saavnEndpointCache = new Map<string, { expiresAt: number; value: unknown }>();
+const searchRouteCache = new Map<string, { expiresAt: number; value: unknown }>();
+const ytSearchRouteCache = new Map<string, { expiresAt: number; value: unknown }>();
+const matchAudioRouteCache = new Map<string, { expiresAt: number; value: NormalizedTrack | null }>();
+const resolveLinkRouteCache = new Map<string, { expiresAt: number; value: unknown }>();
+
+// Pure-TypeScript DES-ECB decryptor for JioSaavn v4 encrypted_media_url (key: "38346591")
+const DES_IP = [
+  58, 50, 42, 34, 26, 18, 10, 2, 60, 52, 44, 36, 28, 20, 12, 4,
+  62, 54, 46, 38, 30, 22, 14, 6, 64, 56, 48, 40, 32, 24, 16, 8,
+  57, 49, 41, 33, 25, 17, 9, 1, 59, 51, 43, 35, 27, 19, 11, 3,
+  61, 53, 45, 37, 29, 21, 13, 5, 63, 55, 47, 39, 31, 23, 15, 7,
+];
+const DES_FP = [
+  40, 8, 48, 16, 56, 24, 64, 32, 39, 7, 47, 15, 55, 23, 63, 31,
+  38, 6, 46, 14, 54, 22, 62, 30, 37, 5, 45, 13, 53, 21, 61, 29,
+  36, 4, 44, 12, 52, 20, 60, 28, 35, 3, 43, 11, 51, 19, 59, 27,
+  34, 2, 42, 10, 50, 18, 58, 26, 33, 1, 41, 9, 49, 17, 57, 25,
+];
+const DES_E = [
+  32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9, 8, 9, 10, 11,
+  12, 13, 12, 13, 14, 15, 16, 17, 16, 17, 18, 19, 20, 21, 20, 21,
+  22, 23, 24, 25, 24, 25, 26, 27, 28, 29, 28, 29, 30, 31, 32, 1,
+];
+const DES_P = [
+  16, 7, 20, 21, 29, 12, 28, 17, 1, 15, 23, 26, 5, 18, 31, 10,
+  2, 8, 24, 14, 32, 27, 3, 9, 19, 13, 30, 6, 22, 11, 4, 25,
+];
+const DES_PC1 = [
+  57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18,
+  10, 2, 59, 51, 43, 35, 27, 19, 11, 3, 60, 52, 44, 36,
+  63, 55, 47, 39, 31, 23, 15, 7, 62, 54, 46, 38, 30, 22,
+  14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 28, 20, 12, 4,
+];
+const DES_PC2 = [
+  14, 17, 11, 24, 1, 5, 3, 28, 15, 6, 21, 10, 23, 19, 12, 4,
+  26, 8, 16, 7, 27, 20, 13, 2, 41, 52, 31, 37, 47, 55, 30, 40,
+  51, 45, 33, 48, 44, 49, 39, 56, 34, 53, 46, 42, 50, 36, 29, 32,
+];
+const DES_SHIFTS = [1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1];
+const DES_S = [
+  [14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7, 0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8, 4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0, 15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13],
+  [15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10, 3, 13, 4, 7, 15, 2, 8, 14, 12, 0, 1, 10, 6, 9, 11, 5, 0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15, 13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9],
+  [10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8, 13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1, 13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7, 1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12],
+  [7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15, 13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9, 10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4, 3, 15, 0, 6, 10, 1, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14],
+  [2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9, 14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6, 4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14, 11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3],
+  [12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11, 10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8, 9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6, 4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13],
+  [4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1, 13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6, 1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2, 6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12],
+  [13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7, 1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2, 7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8, 2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11],
+];
+const desPerm = (bits: number[], table: number[]) => table.map((p) => bits[p - 1]);
+const desBytesToBits = (buf: Uint8Array) => {
+  const out: number[] = [];
+  for (const b of buf) {
+    for (let i = 7; i >= 0; i--) out.push((b >> i) & 1);
+  }
+  return out;
+};
+const desBitsToBuf = (bits: number[]) => {
+  const out = Buffer.alloc(bits.length / 8);
+  for (let i = 0; i < out.length; i++) {
+    let v = 0;
+    for (let j = 0; j < 8; j++) v = (v << 1) | bits[i * 8 + j];
+    out[i] = v;
+  }
+  return out;
+};
+const DES_SUBKEYS = (() => {
+  const kb = desPerm(desBytesToBits(Buffer.from('38346591', 'utf8')), DES_PC1);
+  let L = kb.slice(0, 28);
+  let R = kb.slice(28);
+  const sub: number[][] = [];
+  for (const s of DES_SHIFTS) {
+    L = L.slice(s).concat(L.slice(0, s));
+    R = R.slice(s).concat(R.slice(0, s));
+    sub.push(desPerm(L.concat(R), DES_PC2));
+  }
+  return sub;
+})();
+
+function decryptSaavnMediaUrl(encryptedBase64: string): string {
+  try {
+    const buf = Buffer.from(encryptedBase64, 'base64');
+    if (buf.length < 8 || buf.length % 8 !== 0) return '';
+    const out = Buffer.alloc(buf.length);
+    for (let off = 0; off < buf.length; off += 8) {
+      const p = desPerm(desBytesToBits(buf.subarray(off, off + 8)), DES_IP);
+      let L = p.slice(0, 32);
+      let R = p.slice(32);
+      for (let round = 15; round >= 0; round--) {
+        const k = DES_SUBKEYS[round];
+        const er = desPerm(R, DES_E);
+        const x = er.map((bit, i) => bit ^ k[i]);
+        const sb: number[] = [];
+        for (let s = 0; s < 8; s++) {
+          const i6 = s * 6;
+          const row = (x[i6] << 1) | x[i6 + 5];
+          const col = (x[i6 + 1] << 3) | (x[i6 + 2] << 2) | (x[i6 + 3] << 1) | x[i6 + 4];
+          const val = DES_S[s][row * 16 + col];
+          sb.push((val >> 3) & 1, (val >> 2) & 1, (val >> 1) & 1, val & 1);
+        }
+        const f = desPerm(sb, DES_P);
+        const nextR = L.map((bit, i) => bit ^ f[i]);
+        L = R;
+        R = nextR;
+      }
+      desBitsToBuf(desPerm(R.concat(L), DES_FP)).copy(out, off);
+    }
+    const pad = out[out.length - 1];
+    const clean = pad >= 1 && pad <= 8 ? out.subarray(0, out.length - pad) : out;
+    const url = clean.toString('utf8').trim();
+    return url.startsWith('http') ? url : '';
+  } catch {
+    return '';
+  }
+}
 
 function decodeEntities(input: string): string {
   return input
@@ -288,24 +434,323 @@ function normalizeItunesVideo(raw: RawItunesVideo): NormalizedTrack | null {
   };
 }
 
-async function fetchSaavnJson<T>(endpointPath: string): Promise<T | null> {
-  for (const base of SAAVN_BASES) {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 7000);
-    try {
-      const res = await fetch(`${base}${endpointPath}`, {
-        signal: controller.signal,
-        headers: {
-          Accept: 'application/json',
-          'User-Agent': 'SwaraMusicPlayer/1.0',
-        },
+function saavnImgArray(url?: string): RawSaavnImage[] {
+  if (!url) return [];
+  const base = url.replace('http://', 'https://');
+  return [
+    { quality: '50x50', url: base.replace(/(50x50|150x150|500x500)/, '50x50') },
+    { quality: '150x150', url: base.replace(/(50x50|150x150|500x500)/, '150x150') },
+    { quality: '500x500', url: base.replace(/(50x50|150x150|500x500)/, '500x500') },
+  ];
+}
+
+interface RawV4ArtistNode {
+  id?: string;
+  name?: string;
+  role?: string;
+  image?: string;
+}
+
+interface RawV4Song {
+  id?: string;
+  title?: string;
+  subtitle?: string;
+  year?: string | number;
+  language?: string;
+  image?: string;
+  more_info?: {
+    album?: string;
+    album_id?: string;
+    label?: string;
+    duration?: string | number;
+    release_date?: string | null;
+    encrypted_media_url?: string;
+    '320kbps'?: string | boolean;
+    music?: string;
+    artistMap?: {
+      primary_artists?: RawV4ArtistNode[];
+      artists?: RawV4ArtistNode[];
+    };
+  };
+}
+
+function mapV4SongToRawSaavn(raw: RawV4Song): RawSaavnSong | null {
+  if (!raw?.id) return null;
+  const enc = raw.more_info?.encrypted_media_url;
+  const baseStream = enc ? decryptSaavnMediaUrl(enc) : '';
+  if (!baseStream) return null;
+
+  const is320 = raw.more_info?.['320kbps'] === 'true' || raw.more_info?.['320kbps'] === true;
+  const makeVariant = (kbps: string) =>
+    /_\d+\.mp4/i.test(baseStream)
+      ? baseStream.replace(/_\d+\.mp4/i, `_${kbps}.mp4`)
+      : baseStream;
+
+  const downloadUrl: RawSaavnDownload[] = [];
+  if (is320) downloadUrl.push({ quality: '320kbps', url: makeVariant('320') });
+  downloadUrl.push({ quality: '160kbps', url: makeVariant('160') });
+  downloadUrl.push({ quality: '96kbps', url: makeVariant('96') });
+
+  const v4Primary = raw.more_info?.artistMap?.primary_artists || [];
+  const v4All = raw.more_info?.artistMap?.artists || [];
+  const mapArt = (a: RawV4ArtistNode): RawSaavnArtist => ({
+    id: a.id,
+    name: a.name,
+    role: a.role,
+    image: saavnImgArray(a.image),
+  });
+
+  const primary = v4Primary.map(mapArt);
+  const all = v4All.map(mapArt);
+  if (primary.length === 0 && raw.more_info?.music) {
+    primary.push({ name: raw.more_info.music });
+  }
+
+  return {
+    id: raw.id,
+    name: raw.title,
+    year: raw.year,
+    releaseDate: raw.more_info?.release_date || null,
+    duration: raw.more_info?.duration,
+    language: raw.language,
+    label: raw.more_info?.label,
+    album: {
+      id: raw.more_info?.album_id,
+      name: raw.more_info?.album,
+    },
+    artists: { primary, all },
+    image: saavnImgArray(raw.image),
+    downloadUrl,
+  };
+}
+
+function mapV4AlbumToRawSaavn(raw: {
+  id?: string;
+  title?: string;
+  subtitle?: string;
+  year?: string | number;
+  language?: string;
+  list_count?: string | number;
+  image?: string;
+  more_info?: {
+    song_count?: string | number;
+    music?: string;
+    artistMap?: {
+      primary_artists?: RawV4ArtistNode[];
+      artists?: RawV4ArtistNode[];
+    };
+  };
+}): RawSaavnAlbum {
+  const primary = (raw.more_info?.artistMap?.primary_artists || []).map((a) => ({
+    id: a.id,
+    name: a.name,
+    role: a.role,
+  }));
+  if (primary.length === 0 && (raw.more_info?.music || raw.subtitle)) {
+    primary.push({ name: raw.more_info?.music || raw.subtitle });
+  }
+  return {
+    id: raw.id,
+    name: raw.title,
+    title: raw.title,
+    year: raw.year,
+    language: raw.language,
+    songCount: Number(raw.more_info?.song_count || raw.list_count) || undefined,
+    image: saavnImgArray(raw.image),
+    artists: { primary, all: [] },
+  };
+}
+
+async function fetchDirectJioSaavnOfficial<T>(endpointPath: string): Promise<T | null> {
+  const [pathOnly, queryStr = ''] = endpointPath.split('?');
+  const params = new URLSearchParams(queryStr);
+  let callUrl = '';
+
+  if (pathOnly === '/search/songs') {
+    const q = params.get('query') || '';
+    const p = params.get('page') || '1';
+    const n = params.get('limit') || '20';
+    callUrl = `https://www.jiosaavn.com/api.php?__call=search.getResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(
+      q
+    )}&p=${encodeURIComponent(p)}&n=${encodeURIComponent(n)}`;
+  } else if (pathOnly === '/search/albums') {
+    const q = params.get('query') || '';
+    const n = params.get('limit') || '10';
+    callUrl = `https://www.jiosaavn.com/api.php?__call=search.getAlbumResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(
+      q
+    )}&n=${encodeURIComponent(n)}`;
+  } else if (pathOnly === '/search/playlists') {
+    const q = params.get('query') || '';
+    const n = params.get('limit') || '10';
+    callUrl = `https://www.jiosaavn.com/api.php?__call=search.getPlaylistResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(
+      q
+    )}&n=${encodeURIComponent(n)}`;
+  } else if (pathOnly === '/search/artists') {
+    const q = params.get('query') || '';
+    const n = params.get('limit') || '8';
+    callUrl = `https://www.jiosaavn.com/api.php?__call=search.getArtistResults&_format=json&_marker=0&api_version=4&ctx=web6dot0&q=${encodeURIComponent(
+      q
+    )}&n=${encodeURIComponent(n)}`;
+  } else if (pathOnly === '/albums') {
+    const id = params.get('id') || '';
+    callUrl = `https://www.jiosaavn.com/api.php?__call=content.getAlbumDetails&_format=json&_marker=0&api_version=4&ctx=web6dot0&albumid=${encodeURIComponent(
+      id
+    )}`;
+  } else if (pathOnly === '/playlists') {
+    const id = params.get('id') || '';
+    const n = params.get('limit') || '40';
+    callUrl = `https://www.jiosaavn.com/api.php?__call=playlist.getDetails&_format=json&_marker=0&api_version=4&ctx=web6dot0&listid=${encodeURIComponent(
+      id
+    )}&n=${encodeURIComponent(n)}`;
+  } else if (pathOnly.startsWith('/artists/')) {
+    const id = decodeURIComponent(pathOnly.slice('/artists/'.length));
+    callUrl = `https://www.jiosaavn.com/api.php?__call=artist.getArtistPageDetails&_format=json&_marker=0&api_version=4&ctx=web6dot0&artistId=${encodeURIComponent(
+      id
+    )}`;
+  } else if (/^\/songs\/[^/]+\/lyrics$/.test(pathOnly)) {
+    const id = decodeURIComponent(pathOnly.split('/')[2] || '');
+    callUrl = `https://www.jiosaavn.com/api.php?__call=lyrics.getLyrics&_format=json&_marker=0&api_version=4&ctx=web6dot0&lyrics_id=${encodeURIComponent(
+      id
+    )}`;
+  } else {
+    return null;
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 3200);
+  try {
+    const res = await fetch(callUrl, {
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/json',
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+      },
+    });
+    clearTimeout(timeout);
+    if (!res.ok) return null;
+    const raw = (await res.json()) as Record<string, unknown>;
+
+    if (pathOnly === '/search/songs') {
+      const list = Array.isArray(raw.results) ? (raw.results as RawV4Song[]) : [];
+      const mapped = list.map(mapV4SongToRawSaavn).filter((s): s is RawSaavnSong => s !== null);
+      return { results: mapped } as unknown as T;
+    }
+    if (pathOnly === '/search/albums') {
+      const list = Array.isArray(raw.results) ? raw.results : [];
+      return { results: list.map(mapV4AlbumToRawSaavn) } as unknown as T;
+    }
+    if (pathOnly === '/search/playlists') {
+      const list = Array.isArray(raw.results) ? raw.results : [];
+      const mapped = list.map((p: Record<string, unknown>) => {
+        const mi = (p.more_info as Record<string, unknown> | undefined) || {};
+        return {
+          id: String(p.id || ''),
+          name: String(p.title || ''),
+          title: String(p.title || ''),
+          subtitle: String(p.subtitle || ''),
+          songCount: Number(mi.song_count || p.list_count) || undefined,
+          language: String(mi.language || p.language || ''),
+          image: saavnImgArray(typeof p.image === 'string' ? p.image : ''),
+        };
       });
-      clearTimeout(timeout);
-      if (!res.ok) continue;
-      const json = (await res.json()) as { success?: boolean; data?: T };
-      if (json?.data) return json.data;
-    } catch {
-      clearTimeout(timeout);
+      return { results: mapped } as unknown as T;
+    }
+    if (pathOnly === '/search/artists') {
+      const list = Array.isArray(raw.results) ? raw.results : [];
+      const mapped = list.map((ar: Record<string, unknown>) => ({
+        id: String(ar.id || ''),
+        name: String(ar.name || ''),
+        role: String(ar.role || 'Singer'),
+        image: saavnImgArray(typeof ar.image === 'string' ? ar.image : ''),
+      }));
+      return { results: mapped } as unknown as T;
+    }
+    if (pathOnly === '/albums') {
+      if (!raw?.id) return null;
+      const list = Array.isArray(raw.list) ? (raw.list as RawV4Song[]) : [];
+      const albumObj = mapV4AlbumToRawSaavn(raw as Parameters<typeof mapV4AlbumToRawSaavn>[0]);
+      albumObj.songs = list.map(mapV4SongToRawSaavn).filter((s): s is RawSaavnSong => s !== null);
+      return albumObj as unknown as T;
+    }
+    if (pathOnly === '/playlists') {
+      if (!raw?.id) return null;
+      const list = Array.isArray(raw.list) ? (raw.list as RawV4Song[]) : [];
+      const pl: RawSaavnPlaylist = {
+        id: String(raw.id),
+        name: String(raw.title || ''),
+        title: String(raw.title || ''),
+        subtitle: String(raw.subtitle || ''),
+        language: String(raw.language || ''),
+        songCount: Number(raw.list_count) || list.length,
+        image: saavnImgArray(typeof raw.image === 'string' ? raw.image : ''),
+        songs: list.map(mapV4SongToRawSaavn).filter((s): s is RawSaavnSong => s !== null),
+      };
+      return pl as unknown as T;
+    }
+    if (pathOnly.startsWith('/artists/')) {
+      const topSongs = Array.isArray(raw.topSongs) ? (raw.topSongs as RawV4Song[]) : [];
+      const topAlbums = Array.isArray(raw.topAlbums) ? raw.topAlbums : [];
+      return {
+        id: String(raw.artistId || ''),
+        name: String(raw.name || ''),
+        followerCount: Number(raw.follower_count) || 0,
+        dominantLanguage: typeof raw.dominantLanguage === 'string' ? raw.dominantLanguage : '',
+        image: saavnImgArray(typeof raw.image === 'string' ? raw.image : ''),
+        topSongs: topSongs.map(mapV4SongToRawSaavn).filter((s): s is RawSaavnSong => s !== null),
+        topAlbums: topAlbums.map(mapV4AlbumToRawSaavn),
+      } as unknown as T;
+    }
+    if (/^\/songs\/[^/]+\/lyrics$/.test(pathOnly)) {
+      return { lyrics: typeof raw.lyrics === 'string' ? raw.lyrics : '' } as unknown as T;
+    }
+    return null;
+  } catch {
+    clearTimeout(timeout);
+    return null;
+  }
+}
+
+async function fetchSaavnJson<T>(endpointPath: string): Promise<T | null> {
+  const cached = getCachedEntry(saavnEndpointCache, endpointPath);
+  if (cached !== undefined) {
+    return cached as T;
+  }
+
+  // Primary: direct official JioSaavn v4 endpoint (~90-150ms, no 3P rate limits)
+  const directData = await fetchDirectJioSaavnOfficial<T>(endpointPath);
+  if (directData !== null) {
+    setCachedEntry(saavnEndpointCache, endpointPath, directData, 6 * 60 * 1000, 350);
+    return directData;
+  }
+
+  // Fallback: third-party proxy only if not currently rate-limited
+  if (Date.now() >= saavnProxyCooldownUntil) {
+    for (const base of SAAVN_BASES) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 3000);
+      try {
+        const res = await fetch(`${base}${endpointPath}`, {
+          signal: controller.signal,
+          headers: {
+            Accept: 'application/json',
+            'User-Agent': 'SwaraMusicPlayer/1.0',
+          },
+        });
+        clearTimeout(timeout);
+        if (res.status === 429) {
+          saavnProxyCooldownUntil = Date.now() + 2 * 60 * 1000;
+          continue;
+        }
+        if (!res.ok) continue;
+        const json = (await res.json()) as { success?: boolean; data?: T };
+        if (json?.data) {
+          setCachedEntry(saavnEndpointCache, endpointPath, json.data, 6 * 60 * 1000, 350);
+          return json.data;
+        }
+      } catch {
+        clearTimeout(timeout);
+      }
     }
   }
   return null;
@@ -630,7 +1075,7 @@ async function fetchYouTubeSuggest(query: string): Promise<string[]> {
   const clean = query.trim();
   if (!clean) return [];
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 3500);
+  const timeout = setTimeout(() => controller.abort(), 2200);
   try {
     const res = await fetch(
       `https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&q=${encodeURIComponent(
@@ -658,7 +1103,7 @@ async function fetchVideosFromYouTube(
   const clean = query.trim();
   if (!clean) return { videos: [] };
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 6500);
+  const timeout = setTimeout(() => controller.abort(), 4000);
   try {
     const res = await fetch(
       `https://www.youtube.com/results?search_query=${encodeURIComponent(clean)}`,
@@ -784,7 +1229,7 @@ async function fetchSongsFromAudius(
   const clean = query.trim();
   if (!clean) return [];
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 4000);
+  const timeout = setTimeout(() => controller.abort(), 2500);
   try {
     const res = await fetch(
       `https://api.audius.co/v1/tracks/search?query=${encodeURIComponent(
@@ -850,7 +1295,7 @@ async function fetchFullVideosFromDailymotion(
   if (!cleanQuery) return [];
 
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 7000);
+  const timeout = setTimeout(() => controller.abort(), 2800);
   try {
     const fetchLimit = Math.min(30, Math.max(12, limit * 2));
     const url = `https://api.dailymotion.com/videos?search=${encodeURIComponent(
@@ -1047,6 +1492,12 @@ async function createServer() {
       return res.status(400).json({ error: 'Search query is required.' });
     }
 
+    const searchCacheKey = `${query.toLowerCase()}|p${page}|l${limit}`;
+    const cachedSearch = getCachedEntry(searchRouteCache, searchCacheKey);
+    if (cachedSearch) {
+      return res.json(cachedSearch);
+    }
+
     try {
       const phoneticQuery = normalizePhoneticQuery(query);
       const [
@@ -1080,7 +1531,7 @@ async function createServer() {
         ).catch(() => null),
       ]);
 
-      // Typo-tolerant fallback: run Saavn using spell-corrected / phonetic suggestion too
+      // Typo-tolerant fallback: only do extra upstream fetch when primary Saavn tracks are scarce (< 5)
       const correctedCandidate =
         ytResult.correctedQuery ||
         (ytSuggests[0] &&
@@ -1094,6 +1545,7 @@ async function createServer() {
       let extraAlbums: RawSaavnAlbum[] = [];
       let extraArtists: RawSaavnArtist[] = [];
       if (
+        rawAudioTracks.length < 5 &&
         correctedCandidate &&
         correctedCandidate.toLowerCase() !== query.toLowerCase()
       ) {
@@ -1208,18 +1660,20 @@ async function createServer() {
         seedTerms.push(`${words[0]} song`);
       }
 
-      if (seedTerms.length > 0) {
+      if (seedTerms.length > 0 && finalTracks.length < 18) {
         const similarBatches = await Promise.all(
           seedTerms
-            .slice(0, 2)
+            .slice(0, 1)
             .map((term) =>
               fetchSongsFromUpstream(term, 1, 12).catch(() => [] as NormalizedTrack[])
             )
         );
         similar = dedupeTracks(similarBatches.flat(), seenIds).slice(0, 16);
+      } else if (finalTracks.length > 8) {
+        similar = finalTracks.slice(8, 20);
       }
 
-      res.json({
+      const payload = {
         query,
         correctedQuery:
           correctedCandidate &&
@@ -1233,7 +1687,11 @@ async function createServer() {
         albums,
         playlists,
         artists,
-      });
+      };
+      if (finalTracks.length > 0 || videoTracks.length > 0) {
+        setCachedEntry(searchRouteCache, searchCacheKey, payload, 4 * 60 * 1000, 150);
+      }
+      res.json(payload);
     } catch (error) {
       console.error('Search error:', error);
       res.status(502).json({
@@ -1387,6 +1845,43 @@ async function createServer() {
       res.json({ query: rawQuery, videos });
     } catch {
       res.status(502).json({ error: 'Could not load music videos.' });
+    }
+  });
+
+  app.get('/api/music/yt-search', async (req, res) => {
+    const rawQuery = String(req.query.query || req.query.q || 'hindi video songs hits').trim();
+    const query = normalizePhoneticQuery(rawQuery) || rawQuery;
+    const limit = Math.min(30, Math.max(1, Number(req.query.limit) || 24));
+    const ytCacheKey = `${rawQuery.toLowerCase()}|${limit}`;
+    const cachedYt = getCachedEntry(ytSearchRouteCache, ytCacheKey);
+    if (cachedYt) {
+      return res.json(cachedYt);
+    }
+
+    try {
+      const ytRes = await fetchVideosFromYouTube(query, limit).catch(() => ({
+        videos: [] as NormalizedTrack[],
+        correctedQuery: undefined,
+      }));
+      let videos = ytRes.videos;
+      if (videos.length < 4) {
+        const dmBackup = await fetchFullVideosFromDailymotion(
+          `${query} video song`,
+          limit - videos.length
+        ).catch(() => [] as NormalizedTrack[]);
+        videos = dedupeTracks([...videos, ...dmBackup]);
+      }
+      const payload = {
+        query: rawQuery,
+        correctedQuery: ytRes.correctedQuery,
+        videos: videos.slice(0, limit),
+      };
+      if (payload.videos.length > 0) {
+        setCachedEntry(ytSearchRouteCache, ytCacheKey, payload, 5 * 60 * 1000, 150);
+      }
+      res.json(payload);
+    } catch {
+      res.status(502).json({ error: 'Could not load YouTube feed.' });
     }
   });
 
@@ -1964,7 +2459,7 @@ async function createServer() {
           return res.status(404).json({ error: 'Could not extract items from this YouTube link.' });
         }
 
-        return res.json({
+        const ytLinkPayload = {
           kind: items.length > 1 || (listId && !videoId) ? 'collection' : 'single',
           title: items.length > 1 ? plTitle : items[0].title,
           subtitle:
@@ -1972,7 +2467,9 @@ async function createServer() {
               ? `${items.length} ad-free tracks imported · Select any to watch or play in background`
               : `${items[0].artist} · Ad-free + Screen-Off Background Ready`,
           items,
-        });
+        };
+        setCachedEntry(resolveLinkRouteCache, rawUrl, ytLinkPayload, 10 * 60 * 1000, 100);
+        return res.json(ytLinkPayload);
       }
 
       // 2. Dailymotion Playlist or Video Link
@@ -2499,9 +2996,15 @@ async function createServer() {
       if (fallbackQ) searchQueries.push(fallbackQ);
     }
 
+    const matchCacheKey = `${rawYtId}|${rawTitle.toLowerCase()}|${rawArtist.toLowerCase()}`;
+    const cachedMatchTrack = getCachedEntry(matchAudioRouteCache, matchCacheKey);
+    if (cachedMatchTrack !== undefined) {
+      return res.json({ track: cachedMatchTrack });
+    }
+
     try {
       const batches = await Promise.all(
-        searchQueries.slice(0, 4).map((q) =>
+        searchQueries.slice(0, 2).map((q) =>
           Promise.all([
             fetchSongsFromUpstream(q, 1, 8).catch(() => [] as NormalizedTrack[]),
             fetchSongsFromAudius(q, 4).catch(() => [] as NormalizedTrack[]),
@@ -2594,6 +3097,7 @@ async function createServer() {
       }
 
       if (bestScore >= 165 && bestTrack) {
+        setCachedEntry(matchAudioRouteCache, matchCacheKey, bestTrack, 15 * 60 * 1000, 300);
         return res.json({ track: bestTrack });
       }
 
@@ -2601,30 +3105,30 @@ async function createServer() {
       if (rawYtId && /^[a-zA-Z0-9_-]{8,16}$/.test(rawYtId)) {
         const ytDirect = await resolveYouTubeAudioStream(rawYtId).catch(() => null);
         if (ytDirect) {
-          return res.json({
-            track: {
-              id: `yt-audio-${rawYtId}`,
-              kind: 'audio',
-              title: rawTitle || `Audio (${rawYtId})`,
-              artist: rawArtist || 'YouTube Audio',
-              album: 'Background Audio Stream',
-              year: '',
-              releaseDate: 'Background Audio',
-              duration,
-              language: 'Audio',
-              artwork: {
-                small: `https://i.ytimg.com/vi/${rawYtId}/mqdefault.jpg`,
-                medium: `https://i.ytimg.com/vi/${rawYtId}/hqdefault.jpg`,
-                large: `https://i.ytimg.com/vi/${rawYtId}/hq720.jpg`,
-              },
-              streams: [
-                {
-                  quality: '160kbps AAC',
-                  url: `/api/music/yt-audio?id=${encodeURIComponent(rawYtId)}`,
-                },
-              ],
+          const ytAudioTrack: NormalizedTrack = {
+            id: `yt-audio-${rawYtId}`,
+            kind: 'audio',
+            title: rawTitle || `Audio (${rawYtId})`,
+            artist: rawArtist || 'YouTube Audio',
+            album: 'Background Audio Stream',
+            year: '',
+            releaseDate: 'Background Audio',
+            duration,
+            language: 'Audio',
+            artwork: {
+              small: `https://i.ytimg.com/vi/${rawYtId}/mqdefault.jpg`,
+              medium: `https://i.ytimg.com/vi/${rawYtId}/hqdefault.jpg`,
+              large: `https://i.ytimg.com/vi/${rawYtId}/hq720.jpg`,
             },
-          });
+            streams: [
+              {
+                quality: '160kbps AAC',
+                url: `/api/music/yt-audio?id=${encodeURIComponent(rawYtId)}`,
+              },
+            ],
+          };
+          setCachedEntry(matchAudioRouteCache, matchCacheKey, ytAudioTrack, 15 * 60 * 1000, 300);
+          return res.json({ track: ytAudioTrack });
         }
       }
 
@@ -2659,116 +3163,121 @@ async function createServer() {
           const exactSeg = normAudioText(dm.title) === segNorm;
           if ((exactSeg || (segRatio >= 0.85 && dmRatio >= 0.55)) && artistHit && durOk) {
             const dmId = dm.id.replace(/^dm-/, '');
-            return res.json({
-              track: {
-                ...dm,
-                id: `dm-audio-${dmId}`,
-                kind: 'audio',
-                streams: [
-                  {
-                    quality: '160kbps M4A',
-                    url: `/api/music/hls-audio?id=${encodeURIComponent(dmId)}&start=0`,
-                  },
-                ],
-              },
-            });
+            const dmAudioTrack: NormalizedTrack = {
+              ...dm,
+              id: `dm-audio-${dmId}`,
+              kind: 'audio',
+              streams: [
+                {
+                  quality: '160kbps M4A',
+                  url: `/api/music/hls-audio?id=${encodeURIComponent(dmId)}&start=0`,
+                },
+              ],
+            };
+            setCachedEntry(matchAudioRouteCache, matchCacheKey, dmAudioTrack, 15 * 60 * 1000, 300);
+            return res.json({ track: dmAudioTrack });
           }
         }
       }
 
+      setCachedEntry(matchAudioRouteCache, matchCacheKey, null, 3 * 60 * 1000, 300);
       res.json({ track: null });
     } catch {
       res.json({ track: null });
     }
   });
 
-  app.get('/api/music/discover', async (_req, res) => {
+  async function buildDiscoverPayload() {
     if (discoverCache && discoverCache.expiresAt > Date.now()) {
-      return res.json(discoverCache.payload);
+      return discoverCache.payload;
     }
 
-    try {
-      const [shelves, playlistRes, albumRes, artistRes, bhojpuriArtistRes] =
-        await Promise.all([
-          Promise.all(
-            DISCOVER_SEEDS.map(async (seed) => {
-              try {
-                const tracks = await fetchSongsFromUpstream(seed.query, 1, 8);
-                return { ...seed, tracks };
-              } catch {
-                return { ...seed, tracks: [] };
-              }
-            })
-          ),
-          fetchSaavnJson<{ results?: RawSaavnPlaylist[] }>(
-            '/search/playlists?query=top%20hindi&limit=8'
-          ).catch(() => null),
-          fetchSaavnJson<{ results?: RawSaavnAlbum[] }>(
-            '/search/albums?query=bollywood%20hits&limit=8'
-          ).catch(() => null),
-          Promise.all(
-            [
-              'Arijit Singh',
-              'Kishore Kumar',
-              'Lata Mangeshkar',
-              'Shreya Ghoshal',
-              'KK',
-              'AR Rahman',
-              'Kumar Sanu',
-              'Diljit Dosanjh',
-            ].map((singer) =>
-              fetchSaavnJson<{ results?: RawSaavnArtist[] }>(
-                `/search/artists?query=${encodeURIComponent(singer)}&limit=1`
-              ).catch(() => null)
-            )
-          ),
-          Promise.all(
-            [
-              'Pawan Singh',
-              'Khesari Lal Yadav',
-              'Shilpi Raj',
-              'Dinesh Lal Yadav',
-              'Manoj Tiwari',
-              'Neelkamal Singh',
-              'Ritesh Pandey',
-              'Akshara Singh',
-            ].map((singer) =>
-              fetchSaavnJson<{ results?: RawSaavnArtist[] }>(
-                `/search/artists?query=${encodeURIComponent(singer)}&limit=1`
-              ).catch(() => null)
-            )
-          ),
-        ]);
+    const [shelves, playlistRes, albumRes, artistRes, bhojpuriArtistRes] =
+      await Promise.all([
+        Promise.all(
+          DISCOVER_SEEDS.map(async (seed) => {
+            try {
+              const tracks = await fetchSongsFromUpstream(seed.query, 1, 8);
+              return { ...seed, tracks };
+            } catch {
+              return { ...seed, tracks: [] };
+            }
+          })
+        ),
+        fetchSaavnJson<{ results?: RawSaavnPlaylist[] }>(
+          '/search/playlists?query=top%20hindi&limit=8'
+        ).catch(() => null),
+        fetchSaavnJson<{ results?: RawSaavnAlbum[] }>(
+          '/search/albums?query=bollywood%20hits&limit=8'
+        ).catch(() => null),
+        Promise.all(
+          [
+            'Arijit Singh',
+            'Kishore Kumar',
+            'Lata Mangeshkar',
+            'Shreya Ghoshal',
+            'KK',
+            'AR Rahman',
+            'Kumar Sanu',
+            'Diljit Dosanjh',
+          ].map((singer) =>
+            fetchSaavnJson<{ results?: RawSaavnArtist[] }>(
+              `/search/artists?query=${encodeURIComponent(singer)}&limit=1`
+            ).catch(() => null)
+          )
+        ),
+        Promise.all(
+          [
+            'Pawan Singh',
+            'Khesari Lal Yadav',
+            'Shilpi Raj',
+            'Dinesh Lal Yadav',
+            'Manoj Tiwari',
+            'Neelkamal Singh',
+            'Ritesh Pandey',
+            'Akshara Singh',
+          ].map((singer) =>
+            fetchSaavnJson<{ results?: RawSaavnArtist[] }>(
+              `/search/artists?query=${encodeURIComponent(singer)}&limit=1`
+            ).catch(() => null)
+          )
+        ),
+      ]);
 
-      const populatedShelves = shelves.filter((s) => s.tracks.length > 0);
-      const playlists = (playlistRes?.results || [])
-        .map(normalizePlaylist)
-        .filter((p): p is NonNullable<typeof p> => p !== null);
-      const albums = (albumRes?.results || [])
-        .map(normalizeAlbum)
-        .filter((a): a is NonNullable<typeof a> => a !== null);
-      const artists = artistRes
-        .map((r) => (r?.results?.[0] ? normalizeArtist(r.results[0]) : null))
-        .filter((a): a is NonNullable<typeof a> => a !== null);
-      const bhojpuriArtists = bhojpuriArtistRes
-        .map((r) => (r?.results?.[0] ? normalizeArtist(r.results[0]) : null))
-        .filter((a): a is NonNullable<typeof a> => a !== null);
+    const populatedShelves = shelves.filter((s) => s.tracks.length > 0);
+    const playlists = (playlistRes?.results || [])
+      .map(normalizePlaylist)
+      .filter((p): p is NonNullable<typeof p> => p !== null);
+    const albums = (albumRes?.results || [])
+      .map(normalizeAlbum)
+      .filter((a): a is NonNullable<typeof a> => a !== null);
+    const artists = artistRes
+      .map((r) => (r?.results?.[0] ? normalizeArtist(r.results[0]) : null))
+      .filter((a): a is NonNullable<typeof a> => a !== null);
+    const bhojpuriArtists = bhojpuriArtistRes
+      .map((r) => (r?.results?.[0] ? normalizeArtist(r.results[0]) : null))
+      .filter((a): a is NonNullable<typeof a> => a !== null);
 
-      const payload = {
-        shelves: populatedShelves,
-        playlists,
-        albums,
-        artists,
-        bhojpuriArtists,
+    const payload = {
+      shelves: populatedShelves,
+      playlists,
+      albums,
+      artists,
+      bhojpuriArtists,
+    };
+
+    if (populatedShelves.length > 0) {
+      discoverCache = {
+        expiresAt: Date.now() + 15 * 60 * 1000,
+        payload,
       };
+    }
+    return payload;
+  }
 
-      if (populatedShelves.length > 0) {
-        discoverCache = {
-          expiresAt: Date.now() + 10 * 60 * 1000,
-          payload,
-        };
-      }
-
+  app.get('/api/music/discover', async (_req, res) => {
+    try {
+      const payload = await buildDiscoverPayload();
       res.json(payload);
     } catch (error) {
       console.error('Discover error:', error);
@@ -3054,6 +3563,73 @@ async function createServer() {
     }
   });
 
+  app.get('/api/music/stream-proxy', async (req, res) => {
+    const rawUrl = String(req.query.url || '').trim();
+    if (!rawUrl) {
+      return res.status(400).send('Stream URL is required.');
+    }
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl);
+    } catch {
+      return res.status(400).send('Invalid stream URL.');
+    }
+    if (parsedUrl.protocol !== 'https:' && parsedUrl.protocol !== 'http:') {
+      return res.status(400).send('Unsupported protocol.');
+    }
+    const host = parsedUrl.hostname.toLowerCase();
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      host.startsWith('169.254.')
+    ) {
+      return res.status(403).send('Forbidden host.');
+    }
+
+    try {
+      const headers: Record<string, string> = {
+        'User-Agent': 'SwaraMusicPlayer/1.0',
+      };
+      if (typeof req.headers.range === 'string') {
+        headers.Range = req.headers.range;
+      }
+
+      const upstream = await fetch(parsedUrl.toString(), { headers });
+      if (!upstream.ok || !upstream.body) {
+        return res.status(upstream.status || 502).send('Audio stream unavailable.');
+      }
+
+      res.status(upstream.status);
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader(
+        'Content-Type',
+        upstream.headers.get('content-type') || 'audio/mpeg'
+      );
+      const acceptRanges = upstream.headers.get('accept-ranges');
+      const contentRange = upstream.headers.get('content-range');
+      const contentLength = upstream.headers.get('content-length');
+      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      res.setHeader('Cache-Control', 'public, max-age=600');
+
+      const nodeStream = Readable.fromWeb(
+        upstream.body as unknown as import('stream/web').ReadableStream
+      );
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).send('Stream proxy failed.');
+      }
+    }
+  });
+
   app.get('/api/music/download', async (req, res) => {
     const rawUrl = String(req.query.url || '').trim();
     const rawName = String(req.query.filename || 'swara-media').trim();
@@ -3189,6 +3765,8 @@ async function createServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Swara server running at http://localhost:${PORT}`);
+    // Pre-warm Discover shelves & artist metadata right after boot
+    void buildDiscoverPayload().catch(() => {});
   });
 }
 
