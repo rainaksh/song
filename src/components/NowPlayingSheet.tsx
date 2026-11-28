@@ -81,16 +81,25 @@ export function ensureYouTubeIframeApi(): Promise<void> {
   if (ytApiLoadPromise) return ytApiLoadPromise;
 
   ytApiLoadPromise = new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeoutId);
+      resolve();
+    };
+    const timeoutId = window.setTimeout(finish, 5000);
     const prev = window.onYouTubeIframeAPIReady;
     window.onYouTubeIframeAPIReady = () => {
       prev?.();
-      resolve();
+      finish();
     };
     const existing = document.querySelector('script[src="https://www.youtube.com/iframe_api"]');
     if (!existing) {
       const script = document.createElement('script');
       script.src = 'https://www.youtube.com/iframe_api';
       script.async = true;
+      script.onerror = finish;
       document.head.appendChild(script);
     }
   });
@@ -271,6 +280,7 @@ export function NowPlayingSheet({
 
     let cancelled = false;
     let watchdogTimer: number | null = null;
+    let stallTimer: number | null = null;
     let startedPlayback = false;
     let usedMutedKickstart = false;
     loadedYtIdRef.current = ytId;
@@ -294,7 +304,14 @@ export function NowPlayingSheet({
     };
 
     ensureYouTubeIframeApi().then(() => {
-      if (cancelled || loadedYtIdRef.current !== ytId || !ytContainerRef.current || !window.YT?.Player) {
+      if (cancelled || loadedYtIdRef.current !== ytId || !ytContainerRef.current) {
+        return;
+      }
+      if (!window.YT?.Player) {
+        callbacksRef.current.onEmbedWaiting?.(false);
+        if (callbacksRef.current.onEmbedFallback && callbacksRef.current.track) {
+          callbacksRef.current.onEmbedFallback(callbacksRef.current.track);
+        }
         return;
       }
       ytContainerRef.current.innerHTML = '';
@@ -340,7 +357,18 @@ export function NowPlayingSheet({
                   p.mute?.();
                   p.playVideo?.();
                 }
-              }, 700);
+              }, 600);
+              stallTimer = window.setTimeout(() => {
+                if (cancelled || loadedYtIdRef.current !== ytId || startedPlayback) return;
+                if (callbacksRef.current.bgHandoffActive) return;
+                const state = p.getPlayerState?.();
+                if (state !== 1) {
+                  callbacksRef.current.onEmbedWaiting?.(false);
+                  if (state === -1 || state === 2 || state === undefined) {
+                    callbacksRef.current.onEmbedPlayState?.(false);
+                  }
+                }
+              }, 4500);
             } else {
               p.pauseVideo?.();
             }
@@ -359,6 +387,10 @@ export function NowPlayingSheet({
                 window.clearTimeout(watchdogTimer);
                 watchdogTimer = null;
               }
+              if (stallTimer !== null) {
+                window.clearTimeout(stallTimer);
+                stallTimer = null;
+              }
               if (usedMutedKickstart && !callbacksRef.current.isMuted) {
                 usedMutedKickstart = false;
                 window.setTimeout(() => {
@@ -376,7 +408,6 @@ export function NowPlayingSheet({
               callbacksRef.current.onEmbedWaiting?.(false);
               callbacksRef.current.onEmbedPlayState?.(false);
             } else if (e.data === 3) {
-              startedPlayback = true;
               callbacksRef.current.onEmbedWaiting?.(true);
             } else if (e.data === 0) {
               callbacksRef.current.onEmbedEnded?.();
@@ -387,6 +418,10 @@ export function NowPlayingSheet({
             if (watchdogTimer !== null) {
               window.clearTimeout(watchdogTimer);
               watchdogTimer = null;
+            }
+            if (stallTimer !== null) {
+              window.clearTimeout(stallTimer);
+              stallTimer = null;
             }
             callbacksRef.current.onEmbedWaiting?.(false);
             if (callbacksRef.current.onEmbedFallback && callbacksRef.current.track) {
@@ -405,6 +440,9 @@ export function NowPlayingSheet({
       cancelled = true;
       if (watchdogTimer !== null) {
         window.clearTimeout(watchdogTimer);
+      }
+      if (stallTimer !== null) {
+        window.clearTimeout(stallTimer);
       }
     };
   }, [isYoutube, ytId, ytControlRef]);
@@ -479,6 +517,9 @@ export function NowPlayingSheet({
       if (ev === 'apiready') {
         sendDmCommand('volume', [callbacksRef.current.volume]);
         sendDmCommand('muted', [callbacksRef.current.isMuted]);
+        if (callbacksRef.current.bgHandoffActive) {
+          sendDmCommand('pause');
+        }
         callbacksRef.current.onEmbedWaiting?.(false);
         callbacksRef.current.onEmbedLoaded?.();
       } else if (ev === 'timeupdate') {
@@ -494,6 +535,10 @@ export function NowPlayingSheet({
           callbacksRef.current.onYtTimeUpdate?.(dmTimeRef.current.cur, dur);
         }
       } else if (ev === 'play' || ev === 'playing') {
+        if (callbacksRef.current.bgHandoffActive) {
+          sendDmCommand('pause');
+          return;
+        }
         callbacksRef.current.onEmbedWaiting?.(false);
         callbacksRef.current.onEmbedPlayState?.(true);
       } else if (ev === 'pause') {
@@ -749,7 +794,7 @@ export function NowPlayingSheet({
           <div
             className={
               mobileAudioView !== 'media'
-                ? 'fixed bottom-0 right-0 w-2.5 h-2.5 opacity-[0.001] pointer-events-none overflow-hidden -z-10 lg:static lg:w-full lg:h-auto lg:opacity-100 lg:pointer-events-auto lg:z-auto'
+                ? 'fixed bottom-0 right-0 w-[220px] h-[220px] opacity-[0.001] pointer-events-none overflow-hidden -z-10 lg:static lg:w-full lg:h-auto lg:opacity-100 lg:pointer-events-auto lg:z-auto'
                 : 'w-full'
             }
           >
@@ -758,7 +803,7 @@ export function NowPlayingSheet({
               className={
                 showVisualVideoStage
                   ? 'relative w-full max-w-2xl mx-auto aspect-video rounded-2xl overflow-hidden bg-black shadow-2xl border border-white/[0.1]'
-                  : 'fixed bottom-0 right-0 w-2.5 h-2.5 opacity-[0.001] pointer-events-none overflow-hidden -z-10'
+                  : 'fixed bottom-0 right-0 w-[220px] h-[220px] opacity-[0.001] pointer-events-none overflow-hidden -z-10'
               }
             >
               <video
@@ -784,13 +829,13 @@ export function NowPlayingSheet({
               )}
             </div>
 
-            {/* Single persistent YouTube container that toggles cleanly between 16:9 stage and 10px hidden background bridge */}
+            {/* Single persistent YouTube container (>=200px off-stage so browsers allow iframe autoplay in Audio Mode) */}
             {isYoutube && (
               <div
                 className={
                   showVisualVideoStage
                     ? 'relative w-full max-w-2xl mx-auto aspect-video rounded-2xl overflow-hidden bg-black shadow-2xl border border-white/[0.1]'
-                    : 'fixed bottom-0 right-0 w-2.5 h-2.5 opacity-[0.001] pointer-events-none overflow-hidden -z-10'
+                    : 'fixed bottom-0 right-0 w-[220px] h-[220px] opacity-[0.001] pointer-events-none overflow-hidden -z-10'
                 }
               >
                 <div ref={ytContainerRef} className="w-full h-full" />
@@ -830,7 +875,7 @@ export function NowPlayingSheet({
                 className={
                   showVisualVideoStage
                     ? 'relative w-full max-w-2xl mx-auto aspect-video rounded-2xl overflow-hidden bg-black shadow-2xl border border-white/[0.1]'
-                    : 'fixed bottom-0 right-0 w-2.5 h-2.5 opacity-[0.001] pointer-events-none overflow-hidden -z-10'
+                    : 'fixed bottom-0 right-0 w-[220px] h-[220px] opacity-[0.001] pointer-events-none overflow-hidden -z-10'
                 }
               >
                 <iframe
@@ -838,7 +883,7 @@ export function NowPlayingSheet({
                   key={dmEmbedId}
                   src={`https://www.dailymotion.com/embed/video/${encodeURIComponent(
                     dmEmbedId
-                  )}?autoplay=${isVideoAudioOnly ? 0 : 1}&queue-enable=false&api=postMessage`}
+                  )}?autoplay=1&queue-enable=false&api=postMessage`}
                   title={track.title}
                   allow="autoplay; fullscreen; picture-in-picture"
                   className="w-full h-full border-0"

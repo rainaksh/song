@@ -13,6 +13,12 @@ import type {
 import { decodeHtmlEntities } from './format';
 
 const SAAVN_DIRECT_BASE = 'https://saavn.sumit.co/api';
+const PIPED_CORS_HOSTS = [
+  'https://api.piped.private.coffee',
+  'https://pipedapi.ducks.party',
+];
+let saavnCooldownUntil = 0;
+let pipedCooldownUntil = 0;
 
 function isStaticHostingEnv(): boolean {
   if (typeof window === 'undefined') return false;
@@ -333,15 +339,139 @@ function dedupeTracks(tracks: Track[], excludeIds = new Set<string>()): Track[] 
   return out;
 }
 
-async function directSaavn<T>(endpoint: string, timeoutMs = 4500): Promise<T | null> {
+async function directSaavn<T>(endpoint: string, timeoutMs = 2600): Promise<T | null> {
+  if (Date.now() < saavnCooldownUntil) return null;
   try {
     const res = await fetchWithTimeout(`${SAAVN_DIRECT_BASE}${endpoint}`, undefined, timeoutMs);
+    if (res.status === 429 || res.status >= 500) {
+      saavnCooldownUntil = Date.now() + 90_000;
+      return null;
+    }
     if (!res.ok) return null;
     const json = (await res.json()) as { data?: T };
     return json?.data || null;
   } catch {
     return null;
   }
+}
+
+interface RawPipedItem {
+  url?: string;
+  type?: string;
+  title?: string;
+  thumbnail?: string;
+  uploaderName?: string;
+  uploadedDate?: string;
+  duration?: number;
+}
+
+function extractYtIdFromPipedUrl(rawUrl?: string): string {
+  if (!rawUrl) return '';
+  const match = rawUrl.match(/[?&]v=([a-zA-Z0-9_-]{6,15})/) || rawUrl.match(/\/(?:watch|shorts|embed)\/([a-zA-Z0-9_-]{6,15})/);
+  return match?.[1] || '';
+}
+
+async function pipedFetchJson<T>(path: string, timeoutMs = 3200): Promise<T | null> {
+  if (Date.now() < pipedCooldownUntil) return null;
+  try {
+    return await Promise.any(
+      PIPED_CORS_HOSTS.map(async (host) => {
+        const res = await fetchWithTimeout(`${host}${path}`, undefined, timeoutMs);
+        if (!res.ok) throw new Error(`Piped ${res.status}`);
+        const data = (await res.json()) as T;
+        if (!data) throw new Error('Empty Piped JSON');
+        return data;
+      })
+    );
+  } catch {
+    pipedCooldownUntil = Date.now() + 20_000;
+    return null;
+  }
+}
+
+function mapPipedItemToTrack(
+  raw: RawPipedItem,
+  kind: 'audio' | 'video',
+  albumLabel: string
+): Track | null {
+  const vid = extractYtIdFromPipedUrl(raw.url);
+  const title = decodeHtmlEntities(raw.title || '').trim();
+  const dur = Math.round(Number(raw.duration) || 0);
+  if (!vid || !title) return null;
+  // Filter out 15s shorts or 2-hour full podcasts/jukeboxes for music search
+  if (dur > 0 && (dur < 45 || dur > 960)) return null;
+  const artist = decodeHtmlEntities(raw.uploaderName || 'Music').replace(/\s*-\s*Topic$/i, '').trim() || 'Music';
+  return {
+    id: `yt-${vid}`,
+    kind,
+    title,
+    artist,
+    album: albumLabel,
+    year: '',
+    releaseDate: raw.uploadedDate || (kind === 'video' ? 'Full Video' : 'Full Song'),
+    duration: dur,
+    language: kind === 'video' ? 'YouTube Video' : 'Full Audio',
+    artwork: {
+      small: `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
+      medium: `https://i.ytimg.com/vi/${vid}/hqdefault.jpg`,
+      large: `https://i.ytimg.com/vi/${vid}/hq720.jpg`,
+    },
+    streams: [
+      {
+        quality: kind === 'video' ? 'YouTube HD' : 'YouTube Audio',
+        url: `yt://${vid}`,
+      },
+    ],
+  };
+}
+
+async function pipedSearchTracks(
+  query: string,
+  filter: 'music_songs' | 'videos',
+  kind: 'audio' | 'video',
+  limit = 16,
+  timeoutMs = 3200
+): Promise<Track[]> {
+  const json = await pipedFetchJson<{ items?: RawPipedItem[] }>(
+    `/search?q=${encodeURIComponent(query)}&filter=${filter}`,
+    timeoutMs
+  );
+  if (!json?.items?.length) return [];
+  const out: Track[] = [];
+  const seen = new Set<string>();
+  for (const item of json.items) {
+    if (item.type && item.type !== 'stream') continue;
+    const track = mapPipedItemToTrack(
+      item,
+      kind,
+      kind === 'video' ? 'YouTube Video' : 'YouTube Music'
+    );
+    if (!track || seen.has(track.id)) continue;
+    seen.add(track.id);
+    out.push(track);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+async function pipedPlaylistTracks(
+  listId: string,
+  timeoutMs = 3500
+): Promise<{ name: string; items: Track[] } | null> {
+  const json = await pipedFetchJson<{ name?: string; relatedStreams?: RawPipedItem[] }>(
+    `/playlists/${encodeURIComponent(listId)}`,
+    timeoutMs
+  );
+  if (!json?.relatedStreams?.length) return null;
+  const items = json.relatedStreams
+    .map((item) => mapPipedItemToTrack(item, 'video', decodeHtmlEntities(json.name || 'YouTube Playlist')))
+    .filter((t): t is Track => t !== null)
+    .slice(0, 40);
+  if (items.length === 0) return null;
+  return {
+    name: decodeHtmlEntities(json.name || 'YouTube Playlist'),
+    items,
+  };
 }
 
 const PHONETIC_REPLACEMENTS: Array<[RegExp, string]> = [
@@ -468,7 +598,7 @@ function fetchJsonpSuggest(query: string): Promise<string[]> {
   });
 }
 
-async function directSongs(query: string, limit = 24, timeoutMs = 4500): Promise<Track[]> {
+async function directSongs(query: string, limit = 24, timeoutMs = 2600): Promise<Track[]> {
   const data = await directSaavn<{ results?: RawSaavnSong[] }>(
     `/search/songs?query=${encodeURIComponent(query)}&page=1&limit=${limit}`,
     timeoutMs
@@ -712,17 +842,21 @@ export async function fetchDiscoverData(): Promise<DiscoverPayload> {
   }
 
   const [shelves, playlistRes, albumRes, artistRes, bhojpuriArtistRes] = await Promise.all([
-    mapWithConcurrency(STATIC_DISCOVER_SEEDS, 4, async (seed) => ({
-      ...seed,
-      tracks: await directSongs(seed.query, 8, 4500),
-    })),
+    mapWithConcurrency(STATIC_DISCOVER_SEEDS, 3, async (seed) => {
+      const saavnTracks = await directSongs(seed.query, 8, 2500);
+      if (saavnTracks.length > 0) return { ...seed, tracks: saavnTracks };
+      const pipedTracks = await pipedSearchTracks(seed.query, 'music_songs', 'audio', 8, 3200);
+      if (pipedTracks.length > 0) return { ...seed, tracks: pipedTracks };
+      const itunesTracks = await directItunesSongs(seed.query, 8, 2600);
+      return { ...seed, tracks: itunesTracks };
+    }),
     directSaavn<{ results?: RawSaavnPlaylist[] }>(
       '/search/playlists?query=top%20hindi&limit=8',
-      4500
+      2500
     ),
     directSaavn<{ results?: RawSaavnAlbum[] }>(
       '/search/albums?query=bollywood%20hits&limit=8',
-      4500
+      2500
     ),
     mapWithConcurrency(
       [
@@ -739,7 +873,7 @@ export async function fetchDiscoverData(): Promise<DiscoverPayload> {
       (singer) =>
         directSaavn<{ results?: RawSaavnArtist[] }>(
           `/search/artists?query=${encodeURIComponent(singer)}&limit=1`,
-          4000
+          2400
         )
     ),
     mapWithConcurrency(
@@ -757,12 +891,12 @@ export async function fetchDiscoverData(): Promise<DiscoverPayload> {
       (singer) =>
         directSaavn<{ results?: RawSaavnArtist[] }>(
           `/search/artists?query=${encodeURIComponent(singer)}&limit=1`,
-          4000
+          2400
         )
     ),
   ]);
 
-  return {
+  const payload: DiscoverPayload = {
     shelves: shelves.filter((s) => s.tracks.length > 0),
     playlists: (playlistRes?.results || [])
       .map(normalizePlaylist)
@@ -777,6 +911,10 @@ export async function fetchDiscoverData(): Promise<DiscoverPayload> {
       .map((r) => (r?.results?.[0] ? normalizeArtist(r.results[0]) : null))
       .filter((a): a is ArtistSummary => a !== null),
   };
+  if (payload.shelves.length > 0) {
+    setClientCache(discoverClientCache, 'discover', payload, 6 * 60 * 1000, 4);
+  }
+  return payload;
 }
 
 export async function fetchSearchData(
@@ -807,25 +945,34 @@ export async function fetchSearchData(
   const phoneticQuery = normalizePhoneticQuery(query) || query.trim();
   const saavnQuery = phoneticQuery;
 
-  const [rawTracks, suggestions, videos, audiusTracks, albumData, playlistData, artistData] =
-    await Promise.all([
-      directSongs(saavnQuery, limit, 4500).catch(() => []),
-      fetchJsonpSuggest(saavnQuery).catch(() => []),
-      directDailymotionVideos(`${phoneticQuery} video song`, 12, 4500).catch(() => []),
-      directAudiusSongs(phoneticQuery, 6, 3500).catch(() => []),
-      directSaavn<{ results?: RawSaavnAlbum[] }>(
-        `/search/albums?query=${encodeURIComponent(phoneticQuery)}&limit=12`,
-        4000
-      ).catch(() => null),
-      directSaavn<{ results?: RawSaavnPlaylist[] }>(
-        `/search/playlists?query=${encodeURIComponent(phoneticQuery)}&limit=10`,
-        4000
-      ).catch(() => null),
-      directSaavn<{ results?: RawSaavnArtist[] }>(
-        `/search/artists?query=${encodeURIComponent(phoneticQuery)}&limit=8`,
-        4000
-      ).catch(() => null),
-    ]);
+  const [
+    rawTracks,
+    suggestions,
+    pipedSongs,
+    pipedVideos,
+    dmVideos,
+    albumData,
+    playlistData,
+    artistData,
+  ] = await Promise.all([
+    directSongs(saavnQuery, limit, 2600).catch(() => []),
+    fetchJsonpSuggest(saavnQuery).catch(() => []),
+    pipedSearchTracks(phoneticQuery, 'music_songs', 'audio', 16, 3200).catch(() => []),
+    pipedSearchTracks(`${phoneticQuery} video song`, 'videos', 'video', 12, 3200).catch(() => []),
+    directDailymotionVideos(`${phoneticQuery} video song`, 10, 2800).catch(() => []),
+    directSaavn<{ results?: RawSaavnAlbum[] }>(
+      `/search/albums?query=${encodeURIComponent(phoneticQuery)}&limit=12`,
+      2500
+    ).catch(() => null),
+    directSaavn<{ results?: RawSaavnPlaylist[] }>(
+      `/search/playlists?query=${encodeURIComponent(phoneticQuery)}&limit=10`,
+      2500
+    ).catch(() => null),
+    directSaavn<{ results?: RawSaavnArtist[] }>(
+      `/search/artists?query=${encodeURIComponent(phoneticQuery)}&limit=8`,
+      2500
+    ).catch(() => null),
+  ]);
 
   const corrected =
     suggestions[0] && suggestions[0].toLowerCase() !== saavnQuery.toLowerCase()
@@ -837,21 +984,35 @@ export async function fetchSearchData(
   const needExtraQuery =
     corrected &&
     corrected.toLowerCase() !== saavnQuery.toLowerCase() &&
-    rawTracks.length < 6;
+    rawTracks.length < 4 &&
+    Date.now() >= saavnCooldownUntil;
 
   const extraTracks = needExtraQuery
-    ? await directSongs(corrected, limit, 3500).catch(() => [])
+    ? await directSongs(corrected, limit, 2400).catch(() => [])
     : [];
 
-  let tracks = dedupeTracks([...rawTracks, ...extraTracks, ...audiusTracks]);
+  const saavnMerged = dedupeTracks([...rawTracks, ...extraTracks]);
+  // Prioritize studio Saavn tracks when available; otherwise verified Piped YouTube Music full songs;
+  // fall back to instant CORS iTunes AAC previews and finally Audius only if both primary sources failed.
+  let tracks =
+    saavnMerged.length >= 4
+      ? saavnMerged
+      : dedupeTracks([...saavnMerged, ...pipedSongs]);
+
   if (tracks.length === 0) {
-    tracks = await directItunesSongs(phoneticQuery, 12, 3500).catch(() => []);
+    const itunesFallback = await directItunesSongs(phoneticQuery, 12, 2600).catch(() => []);
+    tracks = itunesFallback;
+  }
+  if (tracks.length === 0) {
+    tracks = await directAudiusSongs(phoneticQuery, 6, 2600).catch(() => []);
   }
 
+  const videos = dedupeTracks([...pipedVideos, ...dmVideos]).slice(0, 18);
+
   const seenIds = new Set(tracks.map((t) => t.id));
-  const seedTrack = tracks[0];
+  const seedTrack = saavnMerged[0];
   const seedTerms: string[] = [];
-  if (seedTrack) {
+  if (seedTrack && Date.now() >= saavnCooldownUntil) {
     const firstArtist = seedTrack.artist.split(',')[0].trim();
     if (firstArtist && firstArtist.toLowerCase() !== query.toLowerCase()) {
       seedTerms.push(firstArtist);
@@ -863,11 +1024,13 @@ export async function fetchSearchData(
   const similarBatches =
     seedTerms.length > 0
       ? await Promise.all(
-          seedTerms.slice(0, 2).map((term) => directSongs(term, 10, 3000).catch(() => []))
+          seedTerms.slice(0, 2).map((term) => directSongs(term, 10, 2200).catch(() => []))
         )
-      : [];
+      : pipedSongs.length > tracks.length
+        ? [pipedSongs]
+        : [];
 
-  return {
+  const result: SearchResponse = {
     query,
     correctedQuery: corrected || undefined,
     tracks,
@@ -883,6 +1046,10 @@ export async function fetchSearchData(
       .map(normalizeArtist)
       .filter((a): a is ArtistSummary => a !== null),
   };
+  if (result.tracks.length > 0 || result.videos.length > 0) {
+    setClientCache(searchClientCache, cacheKey, result, 4 * 60 * 1000);
+  }
+  return result;
 }
 
 export async function fetchCollectionData(
@@ -977,6 +1144,16 @@ export async function fetchCollectionData(
     const more = await directSongs(artistName, 24);
     tracks = dedupeTracks([...tracks, ...more]);
   }
+  if (tracks.length < 4) {
+    const pipedArtistSongs = await pipedSearchTracks(
+      `${artistName} hits songs`,
+      'music_songs',
+      'audio',
+      16,
+      3200
+    );
+    tracks = dedupeTracks([...tracks, ...pipedArtistSongs]);
+  }
   const art = pickImages(artistDetail?.image);
   return {
     type: 'artist',
@@ -1012,7 +1189,11 @@ export async function fetchVideosCatalogData(
     }
   }
   const clean = normalizePhoneticQuery(query) || query;
-  return directDailymotionVideos(`${clean} video song`, limit, 4500);
+  const [piped, dm] = await Promise.all([
+    pipedSearchTracks(`${clean} video song`, 'videos', 'video', limit, 3200).catch(() => []),
+    directDailymotionVideos(`${clean} video song`, limit, 3000).catch(() => []),
+  ]);
+  return dedupeTracks([...piped, ...dm]).slice(0, limit);
 }
 
 export async function fetchMatchVideoData(
@@ -1098,6 +1279,11 @@ export async function fetchMatchAudioData(
     }
   }
 
+  // Fast single-shot client audio matcher (skip immediately if YouTube track & Saavn is rate-limited)
+  if (ytId && Date.now() < saavnCooldownUntil) {
+    return null;
+  }
+
   const STOP = new Set([
     'song', 'songs', 'video', 'videos', 'official', 'music', 'audio', 'full',
     'hd', '4k', 'lyric', 'lyrics', 'ft', 'feat', 'new', 'superhit', 'hit',
@@ -1132,13 +1318,11 @@ export async function fetchMatchAudioData(
     .map((p) => norm(p.replace(/#/g, '')))
     .filter((p) => p.length >= 3 && !/^(full|official|4k|hd|video|song)/.test(p));
   const nonArtistSegs = segments.filter((s) => !isArtistOnly(s));
-  const queries =
-    nonArtistSegs.length > 0
-      ? nonArtistSegs.slice(0, 3)
-      : segments.length > 0
-        ? segments.slice(0, 2)
-        : [norm(title)].filter(Boolean);
-  if (queries.length === 0) return null;
+  const querySeg = nonArtistSegs[0] || segments[0] || norm(title);
+  if (!querySeg) return null;
+
+  const querySig = querySeg.split(' ').filter((w) => w.length >= 2 && !STOP.has(w));
+  if (querySig.length === 0) return null;
 
   const videoWords = new Set(
     norm(`${title} ${artist}`)
@@ -1146,33 +1330,22 @@ export async function fetchMatchAudioData(
       .filter((w) => w.length >= 3 && !STOP.has(w))
   );
 
-  for (const querySeg of queries) {
-    const querySig = querySeg.split(' ').filter((w) => w.length >= 2 && !STOP.has(w));
-    if (querySig.length === 0) continue;
-
-    const [saavnWithArtist, audiusList] = await Promise.all([
-      directSongs(`${querySeg} ${artist}`.trim(), 8, 4500),
-      directAudiusSongs(querySeg, 4, 3500),
-    ]);
-    const saavnSongs =
-      saavnWithArtist.length > 0 ? saavnWithArtist : await directSongs(querySeg, 8, 4500);
-    const pool = [...saavnSongs, ...audiusList];
-
-    for (const s of pool) {
-      const candSig = norm(s.title)
-        .split(' ')
-        .filter((w) => w.length >= 2 && !STOP.has(w));
-      if (candSig.length === 0) continue;
-      const candArtistWords = norm(s.artist)
-        .split(' ')
-        .filter((w) => w.length >= 3);
-      const artistHit = candArtistWords.some((w) => videoWords.has(w));
-      const matched = querySig.filter((q) => candSig.includes(q)).length;
-      const exactTitle = norm(s.title) === querySeg && querySig.length >= 3;
-      if (!artistHit && !exactTitle) continue;
-      if (matched === querySig.length && matched / candSig.length >= 0.65) {
-        return s;
-      }
+  const saavnPool = await directSongs(`${querySeg} ${artist}`.trim(), 8, 2200);
+  for (const s of saavnPool) {
+    const candSig = norm(s.title)
+      .split(' ')
+      .filter((w) => w.length >= 2 && !STOP.has(w));
+    if (candSig.length === 0) continue;
+    const candArtistWords = norm(s.artist)
+      .split(' ')
+      .filter((w) => w.length >= 3);
+    const artistHit = candArtistWords.some((w) => videoWords.has(w));
+    const matched = querySig.filter((q) => candSig.includes(q)).length;
+    const exactTitle = norm(s.title) === querySeg && querySig.length >= 3;
+    if (!artistHit && !exactTitle) continue;
+    if (matched === querySig.length && matched / candSig.length >= 0.65) {
+      setClientCache(matchAudioClientCache, cacheKey, s, 10 * 60 * 1000);
+      return s;
     }
   }
   return null;
@@ -1201,8 +1374,12 @@ export async function fetchSuggestionsData(
   }
   const firstArtist = artist.split(',')[0].trim();
   if (!firstArtist) return [];
-  const tracks = await directSongs(firstArtist, 10, 4000);
-  return tracks.filter((t) => t.id !== excludeId).slice(0, 8);
+  const saavnTracks = await directSongs(firstArtist, 10, 2500);
+  if (saavnTracks.length > 0) {
+    return saavnTracks.filter((t) => t.id !== excludeId).slice(0, 8);
+  }
+  const piped = await pipedSearchTracks(`${firstArtist} songs`, 'music_songs', 'audio', 10, 3200);
+  return piped.filter((t) => t.id !== excludeId).slice(0, 8);
 }
 
 function parseLrcClient(lrc: string): LyricLine[] {
@@ -1477,6 +1654,18 @@ export async function resolveExternalLinkData(
         ) ||
         '';
     const listId = parsed.searchParams.get('list') || '';
+    if (listId && !vid) {
+      const pipedPl = await pipedPlaylistTracks(listId, 3800);
+      if (pipedPl && pipedPl.items.length > 0) {
+        return {
+          kind: 'collection',
+          title: pipedPl.name,
+          subtitle: `${pipedPl.items.length} ad-free videos · Screen Lock & Auto-Next ready`,
+          items: pipedPl.items,
+        };
+      }
+      throw new Error('Could not load videos from this YouTube playlist right now.');
+    }
     if (vid) {
       let title = `YouTube Video (${vid})`;
       let artist = 'YouTube';
@@ -1486,7 +1675,7 @@ export async function resolveExternalLinkData(
             `https://www.youtube.com/watch?v=${vid}`
           )}`,
           undefined,
-          4000
+          3500
         );
         if (noembed.ok) {
           const ne = (await noembed.json()) as { title?: string; author_name?: string };
@@ -1513,17 +1702,24 @@ export async function resolveExternalLinkData(
         },
         streams: [{ quality: 'YouTube HD', url: `yt://${vid}` }],
       };
+      if (listId) {
+        const pipedPl = await pipedPlaylistTracks(listId, 3200);
+        if (pipedPl && pipedPl.items.length > 0) {
+          const rest = pipedPl.items.filter((t) => t.id !== ytTrack.id);
+          return {
+            kind: 'collection',
+            title: pipedPl.name,
+            subtitle: `${rest.length + 1} ad-free videos queued`,
+            items: [ytTrack, ...rest],
+          };
+        }
+      }
       return {
         kind: 'single',
         title: ytTrack.title,
         subtitle: `${ytTrack.artist} · Ad-Free + Background Handoff Ready`,
         items: [ytTrack],
       };
-    }
-    if (listId) {
-      throw new Error(
-        'YouTube playlist links require the live Swara backend server (paste a single video link on static hosting).'
-      );
     }
   }
 
@@ -1581,11 +1777,15 @@ export async function fetchYouTubeFeedData(
     }
   }
   const normalized = normalizePhoneticQuery(clean) || clean;
-  const fallback = await directDailymotionVideos(`${normalized} video song`, limit, 4000);
-  if (fallback.length > 0) {
-    setClientCache(ytFeedClientCache, cacheKey, fallback, 4 * 60 * 1000);
+  const [pipedVideos, dmFallback] = await Promise.all([
+    pipedSearchTracks(normalized, 'videos', 'video', limit, 3400).catch(() => []),
+    directDailymotionVideos(`${normalized} video song`, Math.min(limit, 10), 2800).catch(() => []),
+  ]);
+  const combined = dedupeTracks([...pipedVideos, ...dmFallback]).slice(0, limit);
+  if (combined.length > 0) {
+    setClientCache(ytFeedClientCache, cacheKey, combined, 4 * 60 * 1000);
   }
-  return fallback;
+  return combined;
 }
 
 

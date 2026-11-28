@@ -319,6 +319,7 @@ export default function App() {
   const dmControlRef = useRef<YouTubePlayerControls | null>(null);
   const embedFallbackTriedRef = useRef<Set<string>>(new Set());
   const corsRetryAttemptedRef = useRef<Set<string>>(new Set());
+  const consecutiveFailuresRef = useRef<number>(0);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const eqPreampNodeRef = useRef<GainNode | null>(null);
   const eqFiltersRef = useRef<BiquadFilterNode[]>([]);
@@ -1990,6 +1991,50 @@ export default function App() {
     };
   }, []);
 
+  // Buffering stall watchdog: never leave search result songs stuck spinning endlessly on slow/stalled streams
+  useEffect(() => {
+    if (!isPlaying || !isBuffering || !currentTrack || isCrossfading) return;
+    const trackId = currentTrack.id;
+    const startTime = playbackPosRef.current.currentTime;
+    const isEmbed = isEmbedTrackRef.current && !bgHandoffActiveRef.current;
+    const timeoutMs = isEmbed ? 9000 : 7500;
+
+    const timer = window.setTimeout(() => {
+      if (currentTrackIdRef.current !== trackId || !isPlayingRef.current) return;
+      if (isEmbed) {
+        setIsBuffering(false);
+        return;
+      }
+      const audio = getActiveAudioElement();
+      if (!audio) {
+        setIsBuffering(false);
+        return;
+      }
+      const advanced = Math.abs(audio.currentTime - startTime) > 0.35;
+      if (advanced || audio.readyState >= 3) {
+        setIsBuffering(false);
+        return;
+      }
+      if (bgHandoffActiveRef.current) {
+        setHandoffActive(false);
+        setIsBuffering(false);
+        return;
+      }
+      consecutiveFailuresRef.current += 1;
+      setIsBuffering(false);
+      if (consecutiveFailuresRef.current >= 3 || (queueRef.current.length === 0 && !autoplayRadio)) {
+        consecutiveFailuresRef.current = 0;
+        setIsPlaying(false);
+        showToast('Audio stream timed out. Please pick another track or video version.');
+        return;
+      }
+      showToast('Stream loading timed out -> playing next...');
+      handleNextRef.current();
+    }, timeoutMs);
+
+    return () => window.clearTimeout(timer);
+  }, [isPlaying, isBuffering, currentTrack?.id, isCrossfading, autoplayRadio, getActiveAudioElement, setHandoffActive, showToast]);
+
   // Keep OS audio focus & MediaSession active during screen-off / cross-platform playback
   useEffect(() => {
     const shield = bgShieldAudioRef.current;
@@ -2780,10 +2825,10 @@ export default function App() {
     return sortTracksByOrder(matched, sortOrder);
   }, [detail, eraFilter, selectedYear, sortOrder]);
 
-  // Play any cross-platform / YouTube song cleanly: uses studio <audio> if matched, otherwise seamless hidden YouTube bridge
+  // Play any cross-platform / YouTube song cleanly: uses cached/matched studio <audio> or instant YouTube audio bridge
   const playExternalAsAudio = useCallback(
     async (track: Track, contextList?: Track[]) => {
-      // Synchronously hold user-activation gesture on <audio> BEFORE awaiting network calls
+      // Synchronously hold user-activation gesture on <audio> BEFORE any work
       primeAudioForBackground();
 
       const cleanLabel =
@@ -2793,7 +2838,6 @@ export default function App() {
           .replace(/\(.*?\)|\[.*?\]/g, ' ')
           .replace(/\s+/g, ' ')
           .trim() || track.title;
-      showToast(`Loading "${cleanLabel}"...`);
 
       const buildQueueContext = (resolved: Track): Track[] | undefined => {
         if (!contextList || contextList.length <= 1) return contextList;
@@ -2813,16 +2857,33 @@ export default function App() {
         } else {
           playTrack({ ...track, kind: 'audio' }, buildQueueContext(track));
         }
-        showToast(`Playing "${cleanLabel}" in background audio`);
       };
 
+      const cachedAudio = bgAudioCacheRef.current.get(track.id);
+      if (cachedAudio) {
+        playTrack(cachedAudio, buildQueueContext(cachedAudio));
+        return;
+      }
+
+      // On static GitHub Pages hosting without backend, start embed bridge immediately in user tap gesture
+      if (!getCachedBackendStatus() && track.streams[0]?.url?.startsWith('yt://')) {
+        playViaEmbedBridge();
+        showToast(`Playing "${cleanLabel}"`);
+        return;
+      }
+
+      showToast(`Loading "${cleanLabel}"...`);
       try {
-        const directAudio = await resolveBgAudioForTrack(track);
+        const directAudio = await Promise.race([
+          resolveBgAudioForTrack(track),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 2200)),
+        ]);
         if (directAudio) {
           playTrack(directAudio, buildQueueContext(directAudio));
           return;
         }
         playViaEmbedBridge();
+        showToast(`Playing "${cleanLabel}" in background audio`);
       } catch {
         playViaEmbedBridge();
       }
@@ -3008,6 +3069,7 @@ export default function App() {
     ) {
       return;
     }
+    consecutiveFailuresRef.current = 0;
     setIsPlaying(true);
     setIsBuffering(false);
     if (crossfadeSessionRef.current?.inDeck === deckIdx) {
@@ -3108,8 +3170,14 @@ export default function App() {
       setIsBuffering(false);
       return;
     }
+    consecutiveFailuresRef.current += 1;
     setIsBuffering(false);
     setIsPlaying(false);
+    if (consecutiveFailuresRef.current >= 3 || (queueRef.current.length === 0 && !autoplayRadio)) {
+      consecutiveFailuresRef.current = 0;
+      showToast('Stream unavailable for this track. Try searching another version.');
+      return;
+    }
     showToast('Stream unavailable for this track. Trying next...');
     handleNextRef.current();
   };
