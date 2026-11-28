@@ -547,7 +547,11 @@ function mapV4AlbumToRawSaavn(raw: {
     role: a.role,
   }));
   if (primary.length === 0 && (raw.more_info?.music || raw.subtitle)) {
-    primary.push({ name: raw.more_info?.music || raw.subtitle });
+    primary.push({
+      id: undefined,
+      name: raw.more_info?.music || raw.subtitle,
+      role: undefined,
+    });
   }
   return {
     id: raw.id,
@@ -2053,6 +2057,7 @@ async function createServer() {
     string,
     { url: string; mimeType: string; expiresAt: number }
   >();
+  let ytInnertubeBlockedUntil = 0;
 
   async function resolveYouTubeAudioStream(
     ytId: string
@@ -2061,9 +2066,12 @@ async function createServer() {
     if (cached && cached.expiresAt > Date.now()) {
       return { url: cached.url, mimeType: cached.mimeType };
     }
+    if (Date.now() < ytInnertubeBlockedUntil) {
+      return null;
+    }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000);
+    const timeout = setTimeout(() => controller.abort(), 3500);
     try {
       const r = await fetch('https://www.youtube.com/youtubei/v1/player?prettyPrint=false', {
         method: 'POST',
@@ -2092,7 +2100,12 @@ async function createServer() {
         }),
       });
       clearTimeout(timeout);
-      if (!r.ok) return null;
+      if (!r.ok) {
+        if (r.status === 400 || r.status === 403 || r.status === 429) {
+          ytInnertubeBlockedUntil = Date.now() + 5 * 60 * 1000;
+        }
+        return null;
+      }
 
       const data = (await r.json()) as {
         playabilityStatus?: { status?: string };
@@ -2104,7 +2117,12 @@ async function createServer() {
           }>;
         };
       };
-      if (data?.playabilityStatus?.status !== 'OK') return null;
+      if (data?.playabilityStatus?.status !== 'OK') {
+        if (data?.playabilityStatus?.status === 'LOGIN_REQUIRED') {
+          ytInnertubeBlockedUntil = Date.now() + 5 * 60 * 1000;
+        }
+        return null;
+      }
 
       const audioFmts = (data.streamingData?.adaptiveFormats || []).filter(
         (f) => f.url && (f.mimeType || '').startsWith('audio/')

@@ -3,11 +3,23 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
-import { Power, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
+import {
+  Activity,
+  BarChart3,
+  CircleDot,
+  Power,
+  RotateCcw,
+  SlidersHorizontal,
+  Volume2,
+  Waves,
+  X,
+} from 'lucide-react';
 import type { EqualizerPresetId } from '../types/music';
+import { formatDbBadge } from '../utils/audioNormalizer';
 import {
   clampEqDb,
   EQ_BANDS,
@@ -16,14 +28,32 @@ import {
   type EqualizerConfig,
 } from '../utils/equalizer';
 
+type VisualizerTheme = 'bars' | 'waveform' | 'circle' | 'mirror';
+
+const VIZ_THEME_STORAGE_KEY = 'swara_eq_viz_theme_v1';
+
+const VISUALIZER_THEMES: ReadonlyArray<{
+  id: VisualizerTheme;
+  label: string;
+  icon: typeof BarChart3;
+}> = [
+  { id: 'bars', label: 'Bars', icon: BarChart3 },
+  { id: 'waveform', label: 'Waveform', icon: Activity },
+  { id: 'circle', label: 'Circle', icon: CircleDot },
+  { id: 'mirror', label: 'Mirror', icon: Waves },
+];
+
 interface EqualizerProps {
   open: boolean;
   config: EqualizerConfig;
   isPlaying: boolean;
   isEmbedAudio?: boolean;
+  volumeNormEnabled: boolean;
+  normGainDb: number;
   analyserNode: AnalyserNode | null;
   onClose: () => void;
   onToggleEnabled: () => void;
+  onToggleVolumeNorm: () => void;
   onSelectPreset: (presetId: Exclude<EqualizerPresetId, 'custom'>) => void;
   onBandChange: (bandIndex: number, gainDb: number) => void;
   onPreampChange: (preampDb: number) => void;
@@ -229,9 +259,12 @@ export function Equalizer({
   config,
   isPlaying,
   isEmbedAudio = false,
+  volumeNormEnabled,
+  normGainDb,
   analyserNode,
   onClose,
   onToggleEnabled,
+  onToggleVolumeNorm,
   onSelectPreset,
   onBandChange,
   onPreampChange,
@@ -239,6 +272,30 @@ export function Equalizer({
 }: EqualizerProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const smoothedBarsRef = useRef<number[]>(new Array(36).fill(0));
+  const peakCapsRef = useRef<number[]>(new Array(36).fill(0));
+  const smoothedCircleRef = useRef<number[]>(new Array(48).fill(0));
+  const circleAngleRef = useRef<number>(0);
+
+  const [vizTheme, setVizTheme] = useState<VisualizerTheme>(() => {
+    try {
+      const saved = localStorage.getItem(VIZ_THEME_STORAGE_KEY);
+      if (saved === 'bars' || saved === 'waveform' || saved === 'circle' || saved === 'mirror') {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'bars';
+  });
+
+  const handleSelectVizTheme = useCallback((theme: VisualizerTheme) => {
+    setVizTheme(theme);
+    try {
+      localStorage.setItem(VIZ_THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -249,7 +306,7 @@ export function Equalizer({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, onClose]);
 
-  // Real-time audio frequency spectrum canvas behind EQ curve
+  // Real-time multi-theme Web Audio API AnalyserNode visualizer (Bars / Waveform / Circle / Mirror)
   useEffect(() => {
     if (!open) return;
     const canvas = canvasRef.current;
@@ -261,58 +318,199 @@ export function Equalizer({
       typeof window !== 'undefined' &&
       window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-    const dataArray = analyserNode
+    const freqData = analyserNode
       ? new Uint8Array(analyserNode.frequencyBinCount)
+      : null;
+    const timeData = analyserNode
+      ? new Float32Array(analyserNode.fftSize)
       : null;
 
     let rafId = 0;
+
+    const sampleLogBandEnergy = (
+      data: Uint8Array | null,
+      index: number,
+      totalBands: number
+    ): number => {
+      if (!data || !isPlaying || prefersReduced) return 0;
+      const startRatio = Math.pow(index / totalBands, 1.5);
+      const endRatio = Math.pow((index + 1) / totalBands, 1.5);
+      const startBin = Math.floor(startRatio * (data.length * 0.75));
+      const endBin = Math.max(startBin + 1, Math.floor(endRatio * (data.length * 0.75)));
+      let sum = 0;
+      for (let b = startBin; b < endBin && b < data.length; b++) {
+        sum += data[b];
+      }
+      return sum / Math.max(1, endBin - startBin) / 255;
+    };
 
     const renderFrame = () => {
       const width = canvas.width;
       const height = canvas.height;
       ctx.clearRect(0, 0, width, height);
 
-      const barCount = smoothedBarsRef.current.length;
-      if (analyserNode && dataArray && isPlaying && config.enabled && !prefersReduced) {
-        analyserNode.getByteFrequencyData(dataArray);
+      const activeAccent = config.enabled;
+      const hasLiveAudio = Boolean(analyserNode && isPlaying && !prefersReduced);
+      if (hasLiveAudio && analyserNode) {
+        if (vizTheme === 'waveform' && timeData) {
+          analyserNode.getFloatTimeDomainData(timeData);
+        } else if (freqData) {
+          analyserNode.getByteFrequencyData(freqData);
+        }
       }
 
-      const gap = 3;
-      const barWidth = (width - gap * (barCount - 1)) / barCount;
+      if (vizTheme === 'bars') {
+        const barCount = smoothedBarsRef.current.length;
+        const gap = 3;
+        const barWidth = (width - gap * (barCount - 1)) / barCount;
 
-      for (let i = 0; i < barCount; i++) {
-        let target = 0;
-        if (analyserNode && dataArray && isPlaying && config.enabled && !prefersReduced) {
-          // Logarithmic bin sampling so bass/mid/treble all display balanced energy
-          const startRatio = Math.pow(i / barCount, 1.55);
-          const endRatio = Math.pow((i + 1) / barCount, 1.55);
-          const startBin = Math.floor(startRatio * (dataArray.length * 0.72));
-          const endBin = Math.max(
-            startBin + 1,
-            Math.floor(endRatio * (dataArray.length * 0.72))
-          );
-          let sum = 0;
-          for (let b = startBin; b < endBin && b < dataArray.length; b++) {
-            sum += dataArray[b];
+        for (let i = 0; i < barCount; i++) {
+          const target = sampleLogBandEnergy(freqData, i, barCount);
+          const prev = smoothedBarsRef.current[i];
+          const next = target > prev ? prev + (target - prev) * 0.45 : prev * 0.86;
+          smoothedBarsRef.current[i] = next;
+
+          const prevPeak = peakCapsRef.current[i];
+          const nextPeak = next > prevPeak ? next : Math.max(0, prevPeak - 0.012);
+          peakCapsRef.current[i] = nextPeak;
+
+          const barH = Math.max(2, next * (height - 14));
+          const x = i * (barWidth + gap);
+          const y = height - barH;
+
+          ctx.fillStyle = activeAccent
+            ? `rgba(52, 211, 153, ${(0.14 + next * 0.34).toFixed(3)})`
+            : `rgba(161, 161, 170, ${(0.08 + next * 0.22).toFixed(3)})`;
+          ctx.fillRect(x, y, barWidth, barH);
+
+          if (nextPeak > 0.03) {
+            const capY = Math.max(4, height - nextPeak * (height - 14) - 3);
+            ctx.fillStyle = activeAccent
+              ? 'rgba(110, 231, 183, 0.72)'
+              : 'rgba(212, 212, 216, 0.45)';
+            ctx.fillRect(x, capY, barWidth, 2);
           }
-          target = sum / Math.max(1, endBin - startBin) / 255;
+        }
+      } else if (vizTheme === 'mirror') {
+        const barCount = smoothedBarsRef.current.length;
+        const gap = 3;
+        const barWidth = (width - gap * (barCount - 1)) / barCount;
+        const midY = height / 2;
+
+        for (let i = 0; i < barCount; i++) {
+          const target = sampleLogBandEnergy(freqData, i, barCount);
+          const prev = smoothedBarsRef.current[i];
+          const next = target > prev ? prev + (target - prev) * 0.45 : prev * 0.85;
+          smoothedBarsRef.current[i] = next;
+
+          const halfH = Math.max(1.5, next * (midY - 8));
+          const x = i * (barWidth + gap);
+
+          const grad = ctx.createLinearGradient(0, midY - halfH, 0, midY + halfH);
+          if (activeAccent) {
+            grad.addColorStop(0, 'rgba(52, 211, 153, 0.48)');
+            grad.addColorStop(0.5, 'rgba(16, 185, 129, 0.18)');
+            grad.addColorStop(1, 'rgba(52, 211, 153, 0.48)');
+          } else {
+            grad.addColorStop(0, 'rgba(161, 161, 170, 0.32)');
+            grad.addColorStop(0.5, 'rgba(161, 161, 170, 0.12)');
+            grad.addColorStop(1, 'rgba(161, 161, 170, 0.32)');
+          }
+          ctx.fillStyle = grad;
+          ctx.fillRect(x, midY - halfH, barWidth, halfH * 2);
+        }
+      } else if (vizTheme === 'waveform') {
+        const midY = height / 2;
+        const samples = timeData && hasLiveAudio ? timeData.length : 128;
+        const step = Math.max(1, Math.floor(samples / 120));
+        const lastSampleIdx = Math.max(1, Math.floor((samples - 1) / step) * step);
+
+        ctx.beginPath();
+        let started = false;
+        let lastX = 0;
+        for (let i = 0; i < samples; i += step) {
+          const x = (i / lastSampleIdx) * width;
+          const amp = timeData && hasLiveAudio ? Math.max(-1, Math.min(1, timeData[i])) : 0;
+          const y = midY + amp * (height * 0.42);
+          if (!started) {
+            ctx.moveTo(x, y);
+            started = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+          lastX = x;
+        }
+        ctx.strokeStyle = activeAccent
+          ? 'rgba(52, 211, 153, 0.88)'
+          : 'rgba(161, 161, 170, 0.55)';
+        ctx.lineWidth = 2.2;
+        ctx.lineJoin = 'round';
+        ctx.stroke();
+
+        // Subtle fill to center axis under waveform
+        ctx.lineTo(lastX, midY);
+        ctx.lineTo(0, midY);
+        ctx.closePath();
+        ctx.fillStyle = activeAccent
+          ? 'rgba(52, 211, 153, 0.14)'
+          : 'rgba(161, 161, 170, 0.08)';
+        ctx.fill();
+      } else if (vizTheme === 'circle') {
+        const rayCount = smoothedCircleRef.current.length;
+        const cx = width / 2;
+        const cy = height / 2;
+        const baseRadius = Math.min(width, height) * 0.27;
+        const maxSpike = Math.min(width, height) * 0.21;
+
+        let bassSum = 0;
+        for (let b = 0; b < 6; b++) {
+          bassSum += sampleLogBandEnergy(freqData, b, rayCount);
+        }
+        const bassPulse = (bassSum / 6) * 5;
+        const dynamicBaseR = baseRadius + bassPulse;
+
+        if (hasLiveAudio) {
+          circleAngleRef.current = (circleAngleRef.current + 0.004) % (Math.PI * 2);
         }
 
-        const prev = smoothedBarsRef.current[i];
-        const next = target > prev ? prev + (target - prev) * 0.45 : prev * 0.86;
-        smoothedBarsRef.current[i] = next;
+        // Inner harmonic pulse ring
+        ctx.beginPath();
+        ctx.arc(cx, cy, dynamicBaseR - 2, 0, Math.PI * 2);
+        ctx.strokeStyle = activeAccent
+          ? 'rgba(52, 211, 153, 0.35)'
+          : 'rgba(161, 161, 170, 0.22)';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
 
-        const barH = Math.max(2, next * (height - 10));
-        const x = i * (barWidth + gap);
-        const y = height - barH;
+        // Outer smooth aura polygon + radial rays
+        ctx.beginPath();
+        for (let i = 0; i < rayCount; i++) {
+          // Symmetrical fold so left/right sides of the circle look balanced
+          const foldedIdx = i < rayCount / 2 ? i : rayCount - 1 - i;
+          const target = sampleLogBandEnergy(freqData, foldedIdx, rayCount / 2);
+          const prev = smoothedCircleRef.current[i];
+          const next = target > prev ? prev + (target - prev) * 0.48 : prev * 0.84;
+          smoothedCircleRef.current[i] = next;
 
-        ctx.fillStyle = config.enabled
-          ? `rgba(52, 211, 153, ${(0.12 + next * 0.28).toFixed(3)})`
-          : 'rgba(161, 161, 170, 0.1)';
-        ctx.fillRect(x, y, barWidth, barH);
+          const angle = (i / rayCount) * Math.PI * 2 - Math.PI / 2 + circleAngleRef.current;
+          const spikeLen = 2 + next * maxSpike;
+          const x1 = cx + Math.cos(angle) * dynamicBaseR;
+          const y1 = cy + Math.sin(angle) * dynamicBaseR;
+          const x2 = cx + Math.cos(angle) * (dynamicBaseR + spikeLen);
+          const y2 = cy + Math.sin(angle) * (dynamicBaseR + spikeLen);
+
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
+        }
+        ctx.strokeStyle = activeAccent
+          ? 'rgba(52, 211, 153, 0.78)'
+          : 'rgba(161, 161, 170, 0.42)';
+        ctx.lineWidth = 2.4;
+        ctx.lineCap = 'round';
+        ctx.stroke();
       }
 
-      if (isPlaying && analyserNode && !prefersReduced) {
+      if (hasLiveAudio) {
         rafId = requestAnimationFrame(renderFrame);
       }
     };
@@ -321,7 +519,7 @@ export function Equalizer({
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [open, isPlaying, analyserNode, config.enabled]);
+  }, [open, isPlaying, analyserNode, config.enabled, vizTheme]);
 
   const { linePath, areaPath } = useMemo(() => {
     const svgWidth = 600;
@@ -447,64 +645,104 @@ export function Equalizer({
           )}
         </div>
 
-        {/* Frequency Response Curve + Real-Time Audio Spectrum */}
-        <div className="relative h-28 sm:h-32 rounded-2xl bg-[#0A0C10] border border-white/[0.07] overflow-hidden">
-          <canvas
-            ref={canvasRef}
-            width={600}
-            height={120}
-            className="absolute inset-0 w-full h-full pointer-events-none"
-          />
-
-          <svg
-            viewBox="0 0 600 120"
-            preserveAspectRatio="none"
-            className="relative z-10 w-full h-full pointer-events-none"
-            aria-hidden="true"
-          >
-            <defs>
-              <linearGradient id="swaraEqArea" x1="0" y1="0" x2="0" y2="1">
-                <stop
-                  offset="0%"
-                  stopColor={config.enabled ? '#34d399' : '#71717a'}
-                  stopOpacity="0.28"
-                />
-                <stop
-                  offset="100%"
-                  stopColor={config.enabled ? '#34d399' : '#71717a'}
-                  stopOpacity="0.02"
-                />
-              </linearGradient>
-            </defs>
-
-            {/* Reference horizontal dB lines */}
-            <line x1="0" y1="24" x2="600" y2="24" stroke="rgba(255,255,255,0.05)" />
-            <line
-              x1="0"
-              y1="60"
-              x2="600"
-              y2="60"
-              stroke="rgba(255,255,255,0.14)"
-              strokeDasharray="4 4"
-            />
-            <line x1="0" y1="96" x2="600" y2="96" stroke="rgba(255,255,255,0.05)" />
-
-            <path d={areaPath} fill="url(#swaraEqArea)" />
-            <path
-              d={linePath}
-              fill="none"
-              stroke={config.enabled ? '#34d399' : '#71717a'}
-              strokeWidth="2.5"
-              strokeLinecap="round"
-            />
-          </svg>
-
-          <div className="absolute top-2 left-3 right-3 flex items-center justify-between text-[10px] font-mono tabular-nums text-zinc-500 pointer-events-none">
-            <span>+12 dB</span>
-            <span>0 dB</span>
+        {/* Visualizer Theme Selector + Frequency Response Stage */}
+        <div className="space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-zinc-400">
+              Live Audio Visualizer
+            </span>
+            <div
+              className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#151820] border border-white/[0.07]"
+              role="group"
+              aria-label="Visualizer theme"
+            >
+              {VISUALIZER_THEMES.map((theme) => {
+                const Icon = theme.icon;
+                const active = vizTheme === theme.id;
+                return (
+                  <button
+                    key={theme.id}
+                    type="button"
+                    onClick={() => handleSelectVizTheme(theme.id)}
+                    aria-pressed={active}
+                    className={`h-8 px-2.5 sm:px-3 rounded-lg text-[11px] font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-emerald-500 text-zinc-950 font-semibold'
+                        : 'text-zinc-300 hover:text-white hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    <Icon size={13} />
+                    <span>{theme.label}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
-          <div className="absolute bottom-1.5 left-3 text-[10px] font-mono tabular-nums text-zinc-500 pointer-events-none">
-            -12 dB
+
+          <div
+            className={`relative rounded-2xl bg-[#0A0C10] border border-white/[0.07] overflow-hidden transition-all ${
+              vizTheme === 'circle' ? 'h-40 sm:h-44' : 'h-32 sm:h-36'
+            }`}
+          >
+            <canvas
+              ref={canvasRef}
+              width={600}
+              height={vizTheme === 'circle' ? 168 : 136}
+              className="absolute inset-0 w-full h-full pointer-events-none"
+            />
+
+            <svg
+              viewBox="0 0 600 120"
+              preserveAspectRatio="none"
+              className={`relative z-10 w-full h-full pointer-events-none transition-opacity ${
+                vizTheme === 'circle' ? 'opacity-30' : 'opacity-90'
+              }`}
+              aria-hidden="true"
+            >
+              <defs>
+                <linearGradient id="swaraEqArea" x1="0" y1="0" x2="0" y2="1">
+                  <stop
+                    offset="0%"
+                    stopColor={config.enabled ? '#34d399' : '#71717a'}
+                    stopOpacity={vizTheme === 'waveform' ? '0.12' : '0.26'}
+                  />
+                  <stop
+                    offset="100%"
+                    stopColor={config.enabled ? '#34d399' : '#71717a'}
+                    stopOpacity="0.02"
+                  />
+                </linearGradient>
+              </defs>
+
+              {/* Reference horizontal dB lines */}
+              <line x1="0" y1="24" x2="600" y2="24" stroke="rgba(255,255,255,0.05)" />
+              <line
+                x1="0"
+                y1="60"
+                x2="600"
+                y2="60"
+                stroke="rgba(255,255,255,0.14)"
+                strokeDasharray="4 4"
+              />
+              <line x1="0" y1="96" x2="600" y2="96" stroke="rgba(255,255,255,0.05)" />
+
+              <path d={areaPath} fill="url(#swaraEqArea)" />
+              <path
+                d={linePath}
+                fill="none"
+                stroke={config.enabled ? '#34d399' : '#71717a'}
+                strokeWidth={vizTheme === 'waveform' ? '1.8' : '2.4'}
+                strokeLinecap="round"
+              />
+            </svg>
+
+            <div className="absolute top-2 left-3 right-3 flex items-center justify-between text-[10px] font-mono tabular-nums text-zinc-500 pointer-events-none">
+              <span>+12 dB</span>
+              <span>0 dB</span>
+            </div>
+            <div className="absolute bottom-1.5 left-3 text-[10px] font-mono tabular-nums text-zinc-500 pointer-events-none">
+              -12 dB
+            </div>
           </div>
         </div>
 
@@ -522,6 +760,54 @@ export function Equalizer({
               />
             ))}
           </div>
+        </div>
+
+        {/* Auto Volume Normalization Bar */}
+        <div className="rounded-2xl bg-[#14171D] border border-white/[0.07] px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div
+              className={`w-9 h-9 rounded-xl flex items-center justify-center border shrink-0 transition-colors ${
+                volumeNormEnabled
+                  ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-400'
+                  : 'bg-white/[0.05] border-white/[0.08] text-zinc-400'
+              }`}
+            >
+              <Volume2 size={16} />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <p className="text-xs sm:text-sm font-semibold text-white">
+                  Auto Volume Normalization
+                </p>
+                <span
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-mono tabular-nums border ${
+                    volumeNormEnabled
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25'
+                      : 'bg-white/[0.05] text-zinc-400 border-white/[0.07]'
+                  }`}
+                >
+                  {volumeNormEnabled ? `Target -16 dBFS · ${formatDbBadge(normGainDb)}` : 'Off'}
+                </span>
+              </div>
+              <p className="text-[11px] text-zinc-400 mt-0.5">
+                Automatically balances quiet and loud tracks to prevent sudden volume jumps
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onToggleVolumeNorm}
+            aria-pressed={volumeNormEnabled}
+            className={`h-9 px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 border transition-colors whitespace-nowrap shrink-0 ${
+              volumeNormEnabled
+                ? 'bg-emerald-500 hover:bg-emerald-400 text-zinc-950 border-emerald-400'
+                : 'bg-white/[0.06] hover:bg-white/[0.12] text-zinc-300 border-white/[0.08]'
+            }`}
+          >
+            <Power size={13} />
+            <span>{volumeNormEnabled ? 'Active' : 'Off'}</span>
+          </button>
         </div>
 
         {/* Preamp Gain Trim & Helpful Footnote */}
@@ -553,7 +839,7 @@ export function Equalizer({
 
           <p className="text-[11px] text-zinc-500">
             {isEmbedAudio
-              ? 'Note: Switch video to Audio Mode for full 10-band EQ processing.'
+              ? 'Note: Switch video to Audio Mode for full 10-band EQ & volume normalization.'
               : 'Double-tap any frequency slider to zero that band.'}
           </p>
         </div>

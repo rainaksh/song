@@ -47,6 +47,7 @@ interface YTPlayerInstance {
   setPlaybackRate?: (rate: number) => void;
   getCurrentTime?: () => number;
   getDuration?: () => number;
+  getPlayerState?: () => number;
   destroy?: () => void;
 }
 
@@ -64,7 +65,7 @@ declare global {
           events?: {
             onReady?: (e: { target: YTPlayerInstance }) => void;
             onStateChange?: (e: { data: number; target: YTPlayerInstance }) => void;
-            onError?: () => void;
+            onError?: (e?: { data?: number; target?: YTPlayerInstance }) => void;
           };
         }
       ) => YTPlayerInstance;
@@ -115,6 +116,7 @@ interface NowPlayingSheetProps {
   queue?: Track[];
   videoRef?: RefObject<HTMLVideoElement | null>;
   isVideoAudioOnly?: boolean;
+  bgHandoffActive?: boolean;
   onToggleVideoAudioOnly?: () => void;
   onPlayQueueItem?: (track: Track, index: number) => void;
   onClose: () => void;
@@ -166,6 +168,7 @@ export function NowPlayingSheet({
   queue = [],
   videoRef,
   isVideoAudioOnly = false,
+  bgHandoffActive = false,
   onToggleVideoAudioOnly,
   onPlayQueueItem,
   onClose,
@@ -215,6 +218,7 @@ export function NowPlayingSheet({
     volume,
     isMuted,
     isVideoAudioOnly,
+    bgHandoffActive,
   });
   callbacksRef.current = {
     onEmbedEnded,
@@ -227,6 +231,7 @@ export function NowPlayingSheet({
     volume,
     isMuted,
     isVideoAudioOnly,
+    bgHandoffActive,
   };
 
   const isYoutube = streamUrl.startsWith('yt://');
@@ -247,7 +252,7 @@ export function NowPlayingSheet({
     }
   }, [track?.id, track?.kind, queue.length]);
 
-  // Ad-free YouTube Theater & Audio bridge: cleanly instantiate per ytId so switching searched videos never stalls on the prior song
+  // Ad-free YouTube Theater & Audio bridge: cleanly instantiate per ytId with muted-unlock watchdog
   useEffect(() => {
     if (ytPlayerRef.current) {
       try {
@@ -265,12 +270,21 @@ export function NowPlayingSheet({
     }
 
     let cancelled = false;
+    let watchdogTimer: number | null = null;
+    let startedPlayback = false;
+    let usedMutedKickstart = false;
     loadedYtIdRef.current = ytId;
 
     const bindControls = (player: YTPlayerInstance) => {
       if (!ytControlRef) return;
       ytControlRef.current = {
-        play: () => player.playVideo?.(),
+        play: () => {
+          if (!callbacksRef.current.isMuted) {
+            player.unMute?.();
+            player.setVolume?.(Math.round(callbacksRef.current.volume * 100));
+          }
+          player.playVideo?.();
+        },
         pause: () => player.pauseVideo?.(),
         seekTo: (s: number) => player.seekTo?.(s, true),
         setVolume: (v: number) => player.setVolume?.(Math.round(v * 100)),
@@ -289,23 +303,22 @@ export function NowPlayingSheet({
       targetDiv.style.height = '100%';
       ytContainerRef.current.appendChild(targetDiv);
 
+      const shouldAutoplay = !callbacksRef.current.bgHandoffActive;
+
       const player = new window.YT.Player(targetDiv, {
-        host: 'https://www.youtube-nocookie.com',
         videoId: ytId,
         width: '100%',
         height: '100%',
         playerVars: {
-          autoplay: callbacksRef.current.isVideoAudioOnly || document.hidden ? 0 : 1,
+          autoplay: shouldAutoplay ? 1 : 0,
           controls: 0,
           disablekb: 1,
+          enablejsapi: 1,
           fs: 0,
           rel: 0,
           modestbranding: 1,
           playsinline: 1,
           iv_load_policy: 3,
-          ...(window.location.protocol.startsWith('http')
-            ? { origin: window.location.origin }
-            : {}),
         },
         events: {
           onReady: (e) => {
@@ -314,8 +327,20 @@ export function NowPlayingSheet({
             p.setVolume?.(Math.round(callbacksRef.current.volume * 100));
             if (callbacksRef.current.isMuted) p.mute?.();
             else p.unMute?.();
-            if (!callbacksRef.current.isVideoAudioOnly && !document.hidden) {
+
+            if (!callbacksRef.current.bgHandoffActive) {
               p.playVideo?.();
+              // Watchdog: if strict browser policy blocked unmuted iframe autoplay, kickstart muted & restore unmute
+              watchdogTimer = window.setTimeout(() => {
+                if (cancelled || loadedYtIdRef.current !== ytId || startedPlayback) return;
+                if (callbacksRef.current.bgHandoffActive) return;
+                const state = p.getPlayerState?.();
+                if (state !== 1 && state !== 3) {
+                  usedMutedKickstart = true;
+                  p.mute?.();
+                  p.playVideo?.();
+                }
+              }, 700);
             } else {
               p.pauseVideo?.();
             }
@@ -325,9 +350,22 @@ export function NowPlayingSheet({
           onStateChange: (e) => {
             if (cancelled || loadedYtIdRef.current !== ytId) return;
             if (e.data === 1) {
-              if (callbacksRef.current.isVideoAudioOnly) {
+              if (callbacksRef.current.bgHandoffActive) {
                 e.target.pauseVideo?.();
                 return;
+              }
+              startedPlayback = true;
+              if (watchdogTimer !== null) {
+                window.clearTimeout(watchdogTimer);
+                watchdogTimer = null;
+              }
+              if (usedMutedKickstart && !callbacksRef.current.isMuted) {
+                usedMutedKickstart = false;
+                window.setTimeout(() => {
+                  if (cancelled || loadedYtIdRef.current !== ytId) return;
+                  e.target.unMute?.();
+                  e.target.setVolume?.(Math.round(callbacksRef.current.volume * 100));
+                }, 180);
               }
               callbacksRef.current.onEmbedWaiting?.(false);
               callbacksRef.current.onEmbedPlayState?.(true);
@@ -338,6 +376,7 @@ export function NowPlayingSheet({
               callbacksRef.current.onEmbedWaiting?.(false);
               callbacksRef.current.onEmbedPlayState?.(false);
             } else if (e.data === 3) {
+              startedPlayback = true;
               callbacksRef.current.onEmbedWaiting?.(true);
             } else if (e.data === 0) {
               callbacksRef.current.onEmbedEnded?.();
@@ -345,6 +384,10 @@ export function NowPlayingSheet({
           },
           onError: () => {
             if (cancelled || loadedYtIdRef.current !== ytId) return;
+            if (watchdogTimer !== null) {
+              window.clearTimeout(watchdogTimer);
+              watchdogTimer = null;
+            }
             callbacksRef.current.onEmbedWaiting?.(false);
             if (callbacksRef.current.onEmbedFallback && callbacksRef.current.track) {
               callbacksRef.current.onEmbedFallback(callbacksRef.current.track);
@@ -360,6 +403,9 @@ export function NowPlayingSheet({
 
     return () => {
       cancelled = true;
+      if (watchdogTimer !== null) {
+        window.clearTimeout(watchdogTimer);
+      }
     };
   }, [isYoutube, ytId, ytControlRef]);
 
@@ -755,6 +801,25 @@ export function NowPlayingSheet({
                     className="absolute inset-0 w-full h-full bg-transparent cursor-pointer"
                     aria-label="Pause video"
                   />
+                )}
+                {showVisualVideoStage && !isPlaying && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!isMuted) {
+                        ytPlayerRef.current?.unMute?.();
+                        ytPlayerRef.current?.setVolume?.(Math.round(volume * 100));
+                      }
+                      ytPlayerRef.current?.playVideo?.();
+                      onTogglePlay();
+                    }}
+                    className="absolute inset-0 w-full h-full bg-black/35 flex items-center justify-center cursor-pointer transition-colors hover:bg-black/45"
+                    aria-label="Play YouTube video"
+                  >
+                    <span className="w-16 h-16 rounded-full bg-red-600 text-white flex items-center justify-center shadow-2xl border border-white/20">
+                      <Play size={28} className="fill-white ml-1" />
+                    </span>
+                  </button>
                 )}
               </div>
             )}

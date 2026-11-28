@@ -33,6 +33,7 @@ import {
   Sparkles,
   Trash2,
   Video,
+  Volume2,
   X,
 } from 'lucide-react';
 import heroImage from './assets/images/hero_listening_room_1794531039131.jpg';
@@ -65,6 +66,17 @@ import type {
   SortOrder,
   Track,
 } from './types/music';
+import {
+  clampNormGain,
+  formatDbBadge,
+  linearToDb,
+  loadNormEnabled,
+  loadTrackNormGains,
+  NORM_MAKEUP_LINEAR,
+  persistTrackNormGains,
+  saveNormEnabled,
+  TARGET_RMS_DBFS,
+} from './utils/audioNormalizer';
 import {
   clampEqDb,
   DEFAULT_EQ_CONFIG,
@@ -286,6 +298,9 @@ export default function App() {
     return DEFAULT_EQ_CONFIG;
   });
   const [eqAnalyserNode, setEqAnalyserNode] = useState<AnalyserNode | null>(null);
+  const [volumeNormEnabled, setVolumeNormEnabled] = useState<boolean>(() => loadNormEnabled());
+  const [normGainDb, setNormGainDb] = useState<number>(0);
+  const [bgHandoffActive, setBgHandoffActive] = useState<boolean>(false);
   const [screenLocked, setScreenLocked] = useState<boolean>(() => {
     try {
       return localStorage.getItem(SCREEN_LOCK_STORAGE_KEY) === '1';
@@ -308,6 +323,13 @@ export default function App() {
   const eqPreampNodeRef = useRef<GainNode | null>(null);
   const eqFiltersRef = useRef<BiquadFilterNode[]>([]);
   const eqAnalyserRef = useRef<AnalyserNode | null>(null);
+  const deckNormGainsRef = useRef<WeakMap<HTMLMediaElement, GainNode>>(new WeakMap());
+  const normCompNodeRef = useRef<DynamicsCompressorNode | null>(null);
+  const normMakeupNodeRef = useRef<GainNode | null>(null);
+  const trackNormMapRef = useRef<Record<string, number>>(loadTrackNormGains());
+  const currentNormLinearRef = useRef<number>(1);
+  const volumeNormEnabledRef = useRef<boolean>(volumeNormEnabled);
+  const normPersistTickRef = useRef<number>(0);
   const connectedMediaSourcesRef = useRef<WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>>(
     new WeakMap()
   );
@@ -334,6 +356,12 @@ export default function App() {
   currentTrackRef.current = currentTrack;
   screenLockedRef.current = screenLocked;
   eqConfigRef.current = eqConfig;
+  volumeNormEnabledRef.current = volumeNormEnabled;
+
+  const setHandoffActive = useCallback((active: boolean) => {
+    bgHandoffActiveRef.current = active;
+    setBgHandoffActive(active);
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -377,7 +405,50 @@ export default function App() {
     }
   }, [screenLocked]);
 
-  // Persist & apply 10-band Web Audio API Equalizer parameters smoothly
+  // Persist & apply 10-band Web Audio API Equalizer + Auto Volume Normalization DSP
+  const applyNormToGraph = useCallback(
+    (enabled: boolean, trimLinear: number, timeConstant = 0.08) => {
+      const ctx = audioCtxRef.current;
+      const comp = normCompNodeRef.current;
+      const makeup = normMakeupNodeRef.current;
+      if (!ctx || !comp || !makeup) return;
+
+      const now = ctx.currentTime;
+      const activeAudioEl =
+        activeDeckRef.current === 0 ? deck0Ref.current : deck1Ref.current;
+      const targetEls = crossfadeSessionRef.current
+        ? [activeAudioEl]
+        : [deck0Ref.current, deck1Ref.current, videoRef.current];
+
+      for (const el of targetEls) {
+        if (!el) continue;
+        const deckGain = deckNormGainsRef.current.get(el);
+        if (deckGain) {
+          deckGain.gain.setTargetAtTime(
+            enabled ? clampNormGain(trimLinear) : 1,
+            now,
+            timeConstant
+          );
+        }
+      }
+
+      if (enabled) {
+        comp.threshold.setTargetAtTime(-18, now, 0.04);
+        comp.knee.setTargetAtTime(18, now, 0.04);
+        comp.ratio.setTargetAtTime(3.6, now, 0.04);
+        comp.attack.setTargetAtTime(0.012, now, 0.02);
+        comp.release.setTargetAtTime(0.25, now, 0.02);
+        makeup.gain.setTargetAtTime(NORM_MAKEUP_LINEAR, now, 0.05);
+      } else {
+        comp.threshold.setTargetAtTime(0, now, 0.04);
+        comp.knee.setTargetAtTime(0, now, 0.04);
+        comp.ratio.setTargetAtTime(1, now, 0.04);
+        makeup.gain.setTargetAtTime(1, now, 0.04);
+      }
+    },
+    []
+  );
+
   const applyEqConfigToGraph = useCallback((cfg: EqualizerConfig) => {
     const ctx = audioCtxRef.current;
     const preamp = eqPreampNodeRef.current;
@@ -405,6 +476,8 @@ export default function App() {
       if (!audioCtxRef.current) {
         const ctx = new AudioCtx();
         const preamp = ctx.createGain();
+        const normComp = ctx.createDynamicsCompressor();
+        const normMakeup = ctx.createGain();
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 256;
         analyser.smoothingTimeConstant = 0.78;
@@ -423,12 +496,16 @@ export default function App() {
           head.connect(f);
           head = f;
         }
-        head.connect(analyser);
+        head.connect(normComp);
+        normComp.connect(normMakeup);
+        normMakeup.connect(analyser);
         analyser.connect(ctx.destination);
 
         audioCtxRef.current = ctx;
         eqPreampNodeRef.current = preamp;
         eqFiltersRef.current = filters;
+        normCompNodeRef.current = normComp;
+        normMakeupNodeRef.current = normMakeup;
         eqAnalyserRef.current = analyser;
         setEqAnalyserNode(analyser);
       }
@@ -440,8 +517,11 @@ export default function App() {
           if (mediaEl && !connectedMediaSourcesRef.current.has(mediaEl)) {
             try {
               const source = ctx.createMediaElementSource(mediaEl);
-              source.connect(preamp);
+              const elTrim = ctx.createGain();
+              source.connect(elTrim);
+              elTrim.connect(preamp);
               connectedMediaSourcesRef.current.set(mediaEl, source);
+              deckNormGainsRef.current.set(mediaEl, elTrim);
             } catch {
               // skip if element cannot attach cleanly
             }
@@ -451,11 +531,12 @@ export default function App() {
           ctx.resume().catch(() => {});
         }
         applyEqConfigToGraph(eqConfigRef.current);
+        applyNormToGraph(volumeNormEnabledRef.current, currentNormLinearRef.current, 0.04);
       }
     } catch {
       // browser blocked AudioContext creation
     }
-  }, [applyEqConfigToGraph]);
+  }, [applyEqConfigToGraph, applyNormToGraph]);
 
   useEffect(() => {
     try {
@@ -465,6 +546,91 @@ export default function App() {
     }
     applyEqConfigToGraph(eqConfig);
   }, [eqConfig, applyEqConfigToGraph]);
+
+  // Apply calibrated per-track normalization trim immediately when switching songs
+  useEffect(() => {
+    if (!currentTrack) {
+      currentNormLinearRef.current = 1;
+      setNormGainDb(0);
+      return;
+    }
+    const calibrated = trackNormMapRef.current[currentTrack.id] ?? 1;
+    currentNormLinearRef.current = calibrated;
+    setNormGainDb(volumeNormEnabled ? linearToDb(calibrated) : 0);
+    applyNormToGraph(volumeNormEnabled, calibrated, 0.06);
+  }, [currentTrack?.id, volumeNormEnabled, applyNormToGraph]);
+
+  // Real-time RMS loudness leveling loop (volume-slider compensated, silence-gated, deadzone-smoothed)
+  useEffect(() => {
+    if (!isPlaying || !volumeNormEnabled || !currentTrack || isCrossfading) return;
+    const analyser = eqAnalyserRef.current;
+    if (!analyser) return;
+
+    const floatBuf = new Float32Array(analyser.fftSize);
+    const trackId = currentTrack.id;
+
+    const timer = window.setInterval(() => {
+      if (isEmbedTrackRef.current && !bgHandoffActiveRef.current) return;
+      const masterVol = masterVolumeRef.current.isMuted ? 0 : masterVolumeRef.current.volume;
+      if (masterVol < 0.05) return;
+
+      analyser.getFloatTimeDomainData(floatBuf);
+      let sumSq = 0;
+      for (let i = 0; i < floatBuf.length; i += 1) {
+        const s = floatBuf[i];
+        sumSq += s * s;
+      }
+      const postRms = Math.sqrt(sumSq / floatBuf.length);
+      // Compensate for HTMLMediaElement.volume so user's slider never causes false gain boosts
+      const sourceNormRms = postRms / masterVol;
+      const measuredDbfs = 20 * Math.log10(Math.max(sourceNormRms, 1e-5));
+
+      // Skip silence / quiet fade-ins to prevent noise pumping
+      if (measuredDbfs < -46 || measuredDbfs > -0.5) return;
+
+      const errorDb = TARGET_RMS_DBFS - measuredDbfs;
+      if (Math.abs(errorDb) < 1.2) return;
+
+      // Trim loud songs faster than boosting quiet songs to avoid any volume jumps
+      const rate = errorDb < 0 ? 0.24 : 0.14;
+      const stepDb = Math.max(-2.4, Math.min(1.8, errorDb)) * rate;
+      const nextLinear = clampNormGain(currentNormLinearRef.current * Math.pow(10, stepDb / 20));
+      currentNormLinearRef.current = nextLinear;
+      applyNormToGraph(true, nextLinear, 0.45);
+
+      const nextDb = linearToDb(nextLinear);
+      setNormGainDb((prev) => (Math.abs(prev - nextDb) >= 0.2 ? nextDb : prev));
+
+      trackNormMapRef.current[trackId] = nextLinear;
+      normPersistTickRef.current += 1;
+      if (normPersistTickRef.current % 6 === 0) {
+        persistTrackNormGains(trackNormMapRef.current);
+      }
+    }, 220);
+
+    return () => {
+      window.clearInterval(timer);
+      persistTrackNormGains(trackNormMapRef.current);
+    };
+  }, [isPlaying, volumeNormEnabled, currentTrack?.id, isCrossfading, applyNormToGraph]);
+
+  const handleToggleVolumeNorm = useCallback(() => {
+    ensureEqGraph();
+    setVolumeNormEnabled((prev) => {
+      const next = !prev;
+      saveNormEnabled(next);
+      volumeNormEnabledRef.current = next;
+      const trim = currentNormLinearRef.current;
+      setNormGainDb(next ? linearToDb(trim) : 0);
+      applyNormToGraph(next, trim, 0.05);
+      showToast(
+        next
+          ? 'Auto Volume Normalization On (Consistent Level)'
+          : 'Auto Volume Normalization Off'
+      );
+      return next;
+    });
+  }, [applyNormToGraph, ensureEqGraph, showToast]);
 
   const openEqualizer = useCallback(() => {
     ensureEqGraph();
@@ -970,7 +1136,7 @@ export default function App() {
       currentTrackIdRef.current = targetTrack.id;
       isEmbedTrackRef.current = false;
       bgShadowSyncRef.current = false;
-      bgHandoffActiveRef.current = targetTrack.kind === 'video';
+      setHandoffActive(targetTrack.kind === 'video');
       matchedBgAudioUrlRef.current = resolvedAudioTrack ? streamUrl : '';
       matchedBgAudioRef.current = resolvedAudioTrack
         ? { trackId: targetTrack.id, audioTrack: resolvedAudioTrack }
@@ -1016,7 +1182,7 @@ export default function App() {
 
       return true;
     },
-    [attachMediaStream, beginCrossfadeRamp, finishCrossfade, getDeckElement, getDeckHlsSlot]
+    [attachMediaStream, beginCrossfadeRamp, finishCrossfade, getDeckElement, getDeckHlsSlot, setHandoffActive]
   );
 
   // Resolve a native <audio> URL synchronously for any queued track (including cached video audio)
@@ -1295,10 +1461,10 @@ export default function App() {
           bgShadowSyncRef.current = false;
 
           if (hasValidCachedBg) {
-            bgHandoffActiveRef.current = true;
+            setHandoffActive(true);
             attachShadowOrHandoffAudio(cachedBgUrl, 0, true, true);
           } else {
-            bgHandoffActiveRef.current = false;
+            setHandoffActive(false);
             const audio = getActiveAudioElement();
             if (audio && silentLoopUrlRef.current) {
               bgUnlockingRef.current = false;
@@ -1312,7 +1478,7 @@ export default function App() {
         } else {
           // Pre-arm native <audio> in MUTED shadow mode synchronously inside the user tap gesture!
           // That way locking the screen / switching tabs NEVER needs a fresh user gesture to .play().
-          bgHandoffActiveRef.current = false;
+          setHandoffActive(false);
           bgShadowSyncRef.current = true;
 
           if (hasValidCachedBg) {
@@ -1349,7 +1515,7 @@ export default function App() {
               ytControlRef.current?.pause();
               dmControlRef.current?.pause();
               bgShadowSyncRef.current = false;
-              bgHandoffActiveRef.current = true;
+              setHandoffActive(true);
               attachShadowOrHandoffAudio(bgUrl, cur, true, isPlayingRef.current);
             } else if (bgShadowSyncRef.current && matchedBgAudioUrlRef.current !== bgUrl) {
               // Upgrade muted shadow <audio> to the real matched audio track right now while screen is ON
@@ -1362,8 +1528,10 @@ export default function App() {
           if (!isEmbedStream && !hasValidCachedBg && getActiveAudioElement()) {
             // Native video in background with no separate audio match: stream direct URL via <audio>
             bgShadowSyncRef.current = false;
-            bgHandoffActiveRef.current = true;
+            setHandoffActive(true);
             attachShadowOrHandoffAudio(url, 0, true, true);
+          } else if (isEmbedStream && !hasValidCachedBg) {
+            stopAudioElement();
           }
           return;
         }
@@ -1389,8 +1557,18 @@ export default function App() {
         return;
       }
 
+      // Guard: never pass yt:// or dm-embed:// to HTML5 <audio>
+      if (isEmbedStream) {
+        setHandoffActive(false);
+        bgShadowSyncRef.current = false;
+        matchedBgAudioUrlRef.current = '';
+        stopAudioElement();
+        stopVideoElement();
+        return;
+      }
+
       // Standard Audio Track playback
-      bgHandoffActiveRef.current = false;
+      setHandoffActive(false);
       bgShadowSyncRef.current = false;
       matchedBgAudioUrlRef.current = '';
       stopVideoElement();
@@ -1455,6 +1633,7 @@ export default function App() {
       primeAudioForBackground,
       quality,
       resolveBgAudioForTrack,
+      setHandoffActive,
       showToast,
       startCrossfadeToTrack,
       volume,
@@ -1952,10 +2131,10 @@ export default function App() {
       dmControlRef.current?.pause();
 
       bgShadowSyncRef.current = false;
-      bgHandoffActiveRef.current = true;
+      setHandoffActive(true);
       return attachShadowOrHandoffAudio(bgUrl, seekTargetSec, true, true);
     },
-    [attachShadowOrHandoffAudio, currentTrack, quality]
+    [attachShadowOrHandoffAudio, currentTrack, quality, setHandoffActive]
   );
 
   // Automatic Background Handoff on tab switch / screen lock, plus smooth Video resume on return
@@ -1998,7 +2177,7 @@ export default function App() {
         const audio = getActiveAudioElement();
         const resumeAt = audio ? audio.currentTime : playbackPosRef.current.currentTime;
         const shouldPlay = isPlayingRef.current;
-        bgHandoffActiveRef.current = false;
+        setHandoffActive(false);
         bgShadowSyncRef.current = true;
         if (audio) {
           audio.muted = true;
@@ -2023,7 +2202,7 @@ export default function App() {
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, [attachMediaStream, currentTrack, finishCrossfade, getActiveAudioElement, quality, switchVideoToAudioHandoff]);
+  }, [attachMediaStream, currentTrack, finishCrossfade, getActiveAudioElement, quality, setHandoffActive, switchVideoToAudioHandoff]);
 
   const toggleVideoAudioOnlyMode = useCallback(() => {
     const next = !videoAudioOnlyRef.current;
@@ -2047,7 +2226,7 @@ export default function App() {
       const activeAudio = getActiveAudioElement();
       const resumeAt = activeAudio?.currentTime || playbackPosRef.current.currentTime;
       const shouldPlay = isPlayingRef.current;
-      bgHandoffActiveRef.current = false;
+      setHandoffActive(false);
       bgShadowSyncRef.current = true;
       if (activeAudio) {
         activeAudio.muted = true;
@@ -2069,7 +2248,7 @@ export default function App() {
       }
       showToast('Returned to Video Player');
     }
-  }, [attachMediaStream, currentTrack, finishCrossfade, getActiveAudioElement, quality, showToast, switchVideoToAudioHandoff]);
+  }, [attachMediaStream, currentTrack, finishCrossfade, getActiveAudioElement, quality, setHandoffActive, showToast, switchVideoToAudioHandoff]);
 
   useEffect(() => {
     playTrackRef.current = playTrack;
@@ -2601,7 +2780,7 @@ export default function App() {
     return sortTracksByOrder(matched, sortOrder);
   }, [detail, eraFilter, selectedYear, sortOrder]);
 
-  // Play any cross-platform / missing song purely as ad-free Background Audio
+  // Play any cross-platform / YouTube song cleanly: uses studio <audio> if matched, otherwise seamless hidden YouTube bridge
   const playExternalAsAudio = useCallback(
     async (track: Track, contextList?: Track[]) => {
       // Synchronously hold user-activation gesture on <audio> BEFORE awaiting network calls
@@ -2614,7 +2793,7 @@ export default function App() {
           .replace(/\(.*?\)|\[.*?\]/g, ' ')
           .replace(/\s+/g, ' ')
           .trim() || track.title;
-      showToast(`Loading background audio for "${cleanLabel}"...`);
+      showToast(`Loading "${cleanLabel}"...`);
 
       const buildQueueContext = (resolved: Track): Track[] | undefined => {
         if (!contextList || contextList.length <= 1) return contextList;
@@ -2623,20 +2802,29 @@ export default function App() {
         return [resolved, ...contextList.slice(idx + 1)];
       };
 
+      const playViaEmbedBridge = () => {
+        const rawUrl = track.streams[0]?.url || '';
+        const isEmbed = rawUrl.startsWith('yt://') || rawUrl.startsWith('dm-embed://');
+        if (isEmbed) {
+          setVideoAudioOnlyMode(true);
+          videoAudioOnlyRef.current = true;
+          const bridgeTrack: Track = { ...track, kind: 'video' };
+          playTrack(bridgeTrack, buildQueueContext(bridgeTrack));
+        } else {
+          playTrack({ ...track, kind: 'audio' }, buildQueueContext(track));
+        }
+        showToast(`Playing "${cleanLabel}" in background audio`);
+      };
+
       try {
         const directAudio = await resolveBgAudioForTrack(track);
         if (directAudio) {
           playTrack(directAudio, buildQueueContext(directAudio));
           return;
         }
-
-        const audioVersion = { ...track, kind: 'audio' as const };
-        playTrack(audioVersion, buildQueueContext(audioVersion));
-        showToast(`Playing "${cleanLabel}" in background audio`);
+        playViaEmbedBridge();
       } catch {
-        const audioVersion = { ...track, kind: 'audio' as const };
-        playTrack(audioVersion, buildQueueContext(audioVersion));
-        showToast(`Playing "${cleanLabel}" in background audio`);
+        playViaEmbedBridge();
       }
     },
     [playTrack, primeAudioForBackground, resolveBgAudioForTrack, showToast]
@@ -2916,7 +3104,7 @@ export default function App() {
       finishCrossfade(true);
     }
     if (bgHandoffActiveRef.current) {
-      bgHandoffActiveRef.current = false;
+      setHandoffActive(false);
       setIsBuffering(false);
       return;
     }
@@ -3091,6 +3279,26 @@ export default function App() {
               {isEqNonFlat(eqConfig)
                 ? `EQ · ${getEqPresetLabel(eqConfig.preset)}`
                 : 'Audio Equalizer'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleVolumeNorm}
+            aria-pressed={volumeNormEnabled}
+            className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-xs font-medium border transition-colors whitespace-nowrap ${
+              volumeNormEnabled
+                ? 'bg-emerald-500/15 hover:bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                : 'bg-white/[0.05] hover:bg-white/[0.09] text-zinc-300 border-white/[0.07]'
+            }`}
+            title="Keep all songs at a consistent volume level automatically"
+          >
+            <span className="inline-flex items-center gap-2">
+              <Volume2 size={14} />
+              <span>Auto Volume</span>
+            </span>
+            <span className="font-mono tabular-nums text-[11px]">
+              {volumeNormEnabled ? `On · ${formatDbBadge(normGainDb)}` : 'Off'}
             </span>
           </button>
 
@@ -3943,9 +4151,11 @@ export default function App() {
                             </button>
                             <button
                               type="button"
-                              onClick={() =>
-                                playTrack(searchResults.videos[0], searchResults.videos)
-                              }
+                              onClick={() => {
+                                setVideoAudioOnlyMode(false);
+                                videoAudioOnlyRef.current = false;
+                                playTrack(searchResults.videos[0], searchResults.videos);
+                              }}
                               className="h-8 px-3.5 rounded-lg text-xs font-semibold bg-emerald-500 hover:bg-emerald-400 text-zinc-950 inline-flex items-center gap-1.5 whitespace-nowrap"
                             >
                               <Play size={13} className="fill-zinc-950" />
@@ -3962,7 +4172,11 @@ export default function App() {
                             >
                               <button
                                 type="button"
-                                onClick={() => playTrack(vid, searchResults.videos)}
+                                onClick={() => {
+                                  setVideoAudioOnlyMode(false);
+                                  videoAudioOnlyRef.current = false;
+                                  playTrack(vid, searchResults.videos);
+                                }}
                                 className="group relative aspect-video w-full overflow-hidden bg-black text-left"
                               >
                                 <ArtworkImage
@@ -3995,7 +4209,11 @@ export default function App() {
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   <button
                                     type="button"
-                                    onClick={() => playTrack(vid, searchResults.videos)}
+                                    onClick={() => {
+                                      setVideoAudioOnlyMode(false);
+                                      videoAudioOnlyRef.current = false;
+                                      playTrack(vid, searchResults.videos);
+                                    }}
                                     className="h-7 px-2.5 rounded-md text-[11px] font-semibold bg-emerald-500 hover:bg-emerald-400 text-zinc-950 inline-flex items-center gap-1 whitespace-nowrap"
                                   >
                                     <Film size={11} />
@@ -4626,6 +4844,7 @@ export default function App() {
         queue={queue}
         videoRef={videoRef}
         isVideoAudioOnly={videoAudioOnlyMode}
+        bgHandoffActive={bgHandoffActive}
         onToggleVideoAudioOnly={toggleVideoAudioOnlyMode}
         onPlayQueueItem={(qTrack, qIdx) => playTrack(qTrack, queue.slice(qIdx))}
         onClose={() => setNowPlayingOpen(false)}
@@ -4737,7 +4956,7 @@ export default function App() {
         }}
       />
 
-      {/* 10-Band Studio Audio Equalizer Modal */}
+      {/* 10-Band Studio Audio Equalizer & Auto Volume Normalization Modal */}
       <Equalizer
         open={eqOpen}
         config={eqConfig}
@@ -4747,11 +4966,14 @@ export default function App() {
             currentStreamUrl &&
               (currentStreamUrl.startsWith('yt://') ||
                 currentStreamUrl.startsWith('dm-embed://'))
-          ) && !bgHandoffActiveRef.current
+          ) && !bgHandoffActive
         }
+        volumeNormEnabled={volumeNormEnabled}
+        normGainDb={normGainDb}
         analyserNode={eqAnalyserNode}
         onClose={() => setEqOpen(false)}
         onToggleEnabled={handleToggleEqEnabled}
+        onToggleVolumeNorm={handleToggleVolumeNorm}
         onSelectPreset={handleSelectEqPreset}
         onBandChange={handleEqBandChange}
         onPreampChange={handleEqPreampChange}
